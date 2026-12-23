@@ -170,7 +170,8 @@ impl App {
         self.suche_aus();
         if let Some(r) = spiel_im_vordergrund() {
             self.spiel = r;
-            self.hinweis(if an { "Grüne Tisch-Items an" } else { "Grüne Tisch-Items aus" });
+            let s = fenster::einstellungen().sprache;
+            self.hinweis(s.von(if an { ("Grüne Tisch-Items an", "Green table items on") } else { ("Grüne Tisch-Items aus", "Green table items off") }));
         }
     }
 
@@ -191,10 +192,12 @@ impl App {
         self.status = status;
         let e = fenster::einstellungen();
         let status = Some(status).filter(|_| e.status);
-        if marken != self.szene.marken || status != self.szene.status || e.taste_neu != self.szene.taste_neu {
+        let neu = (e.taste_neu, e.sprache) != (self.szene.taste_neu, self.szene.sprache);
+        if neu || marken != self.szene.marken || status != self.szene.status {
             self.szene.marken = marken;
             self.szene.status = status;
             self.szene.taste_neu = e.taste_neu;
+            self.szene.sprache = e.sprache;
             self.zeichnen();
         }
     }
@@ -228,9 +231,10 @@ impl App {
         self.suche_aus();
         self.spiel = r;
         if !e.inventar {
-            self.hinweis(&format!("Grüne Tisch-Items sind aus, mit F{} einschalten", e.taste_inventar));
+            let text = e.sprache.von(("Grüne Tisch-Items sind aus, einschalten mit", "Green table items are off, turn them on with"));
+            self.hinweis(&format!("{text} F{}", e.taste_inventar));
         } else {
-            self.hinweis("Zum Scannen erst ein Inventar öffnen");
+            self.hinweis(e.sprache.von(("Zum Scannen erst ein Inventar öffnen", "Open an inventory first, then scan")));
         }
     }
 
@@ -302,15 +306,32 @@ impl App {
 }
 
 /// Die Zeile oben im Einstellungsfenster. `suche` ist da, solange im Spiel ein Menü offen ist.
-fn meldung(e: &Einstellungen, suche: Option<Status>, spiel_vorne: bool, von_vorn: bool) -> Meldung {
+pub fn meldung(e: &Einstellungen, suche: Option<Status>, spiel_vorne: bool, von_vorn: bool) -> Meldung {
     const GRAU: Rgb = (0.45, 0.48, 0.52);
-    let (text, unten, farbe) = match suche {
-        _ if !e.inventar => ("Ausgeschaltet".into(), format!("Mit F{} oder unten einschalten", e.taste_inventar), GRAU),
-        Some(s @ Status::KeinInventar) => (s.text(), "Öffne eins oder scanne neu".into(), s.farbe()),
-        Some(s) => (s.text(), "Grün gehört an den Collection Table".into(), s.farbe()),
-        None if spiel_vorne => ("Bereit".into(), "Öffne im Spiel ein Inventar".into(), GRAU),
-        None if von_vorn => ("Neuer Scan kommt".into(), "Sobald ROB RUN wieder vorne ist".into(), Status::Scannt(0).farbe()),
-        None => ("Wartet auf ROB RUN".into(), "Das Spiel ist gerade nicht vorne".into(), GRAU),
+    let sprache = e.sprache;
+    let fest = |text: (&str, &str), unten: (&str, &str)| (sprache.von(text).to_string(), sprache.von(unten).to_string());
+    let ((text, unten), farbe) = match suche {
+        _ if !e.inventar => {
+            let f = e.taste_inventar;
+            let unten = sprache.von((format!("Mit F{f} oder unten einschalten"), format!("Turn on with F{f} or below")));
+            ((sprache.von(("Ausgeschaltet", "Switched off")).to_string(), unten), GRAU)
+        }
+        Some(s) => {
+            let unten = match s {
+                Status::KeinInventar => ("Öffne eins oder scanne neu", "Open one or scan again"),
+                _ => ("Grün gehört an den Collection Table", "Green goes on the Collection Table"),
+            };
+            ((s.text(sprache), sprache.von(unten).to_string()), s.farbe())
+        }
+        None if spiel_vorne => (fest(("Bereit", "Ready"), ("Öffne im Spiel ein Inventar", "Open an inventory in the game")), GRAU),
+        None if von_vorn => {
+            let texte = fest(("Neuer Scan kommt", "New scan is next"), ("Sobald ROB RUN wieder vorne ist", "Once ROB RUN is in front again"));
+            (texte, Status::Scannt(0).farbe())
+        }
+        None => {
+            let texte = fest(("Wartet auf ROB RUN", "Waiting for ROB RUN"), ("Das Spiel ist gerade nicht vorne", "The game is not in front right now"));
+            (texte, GRAU)
+        }
     };
     Meldung { text, unten, farbe }
 }
@@ -418,7 +439,7 @@ pub fn starten(probe: Option<&str>) -> Result<()> {
         let overlay = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             KLASSE,
-            w!("Overlay für ROB RUN (Anzeige)"),
+            w!("ROB RUN Overlay"),
             WS_POPUP,
             0,
             0,
@@ -473,22 +494,25 @@ pub fn starten(probe: Option<&str>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sprache::Sprache;
 
     #[test]
     fn meldungen_passen_neben_den_knopf() {
         let z = Zeichner::neu().unwrap();
-        let an = Einstellungen { inventar: true, taste_inventar: 12, ..Default::default() };
-        let aus = Einstellungen { inventar: false, ..an.clone() };
-        let suche = [Status::Scannt(0), Status::Scannt(88), Status::KeinInventar, Status::Fertig { items: 88, unklar: 88 }, Status::Fertig { items: 0, unklar: 0 }];
-        let mut alle: Vec<Meldung> = suche.into_iter().map(|s| meldung(&an, Some(s), true, false)).collect();
-        alle.extend([meldung(&aus, None, true, false), meldung(&an, None, true, false), meldung(&an, None, false, true), meldung(&an, None, false, false)]);
-        for m in &alle {
-            let breite = fenster::meldung_breite(&z, m).unwrap();
-            assert!(breite <= fenster::MELDUNG_PLATZ, "{m:?} braucht {breite}");
-        }
-        // Jeder Zustand hat seinen eigenen Text.
-        for (i, m) in alle.iter().enumerate() {
-            assert!(alle[i + 1..].iter().all(|n| n.text != m.text), "{m:?} doppelt");
+        for sprache in Sprache::ALLE {
+            let an = Einstellungen { inventar: true, taste_inventar: 12, sprache, ..Default::default() };
+            let aus = Einstellungen { inventar: false, ..an.clone() };
+            let suche = [Status::Scannt(0), Status::Scannt(88), Status::KeinInventar, Status::Fertig { items: 88, unklar: 88 }, Status::Fertig { items: 0, unklar: 0 }];
+            let mut alle: Vec<Meldung> = suche.into_iter().map(|s| meldung(&an, Some(s), true, false)).collect();
+            alle.extend([meldung(&aus, None, true, false), meldung(&an, None, true, false), meldung(&an, None, false, true), meldung(&an, None, false, false)]);
+            for m in &alle {
+                let breite = fenster::meldung_breite(&z, m).unwrap();
+                assert!(breite <= fenster::MELDUNG_PLATZ, "{m:?} braucht {breite}");
+            }
+            // Jeder Zustand hat seinen eigenen Text.
+            for (i, m) in alle.iter().enumerate() {
+                assert!(alle[i + 1..].iter().all(|n| n.text != m.text), "{m:?} doppelt");
+            }
         }
     }
 }

@@ -15,6 +15,8 @@ mod inventar;
 mod bild;
 #[path = "../src/raster.rs"]
 mod raster;
+#[path = "../src/sprache.rs"]
+mod sprache;
 #[path = "../src/status.rs"]
 mod status;
 
@@ -43,7 +45,7 @@ fn main() -> windows::core::Result<()> {
             let marken = sucher.suche(bild, spiel);
             let status = verlauf.weiter(Instant::now(), sucher.lage(), marken.len());
             if vorher != Some(status) {
-                println!("  Bild {nr:2} nach {:4} ms: {}   {:?}", beginn.elapsed().as_millis(), status.text(), sucher.lage());
+                println!("  Bild {nr:2} nach {:4} ms: {}   {:?}", beginn.elapsed().as_millis(), status.text(sprache::Sprache::Deutsch), sucher.lage());
                 vorher = Some(status);
             }
             std::thread::sleep(Duration::from_millis(100));

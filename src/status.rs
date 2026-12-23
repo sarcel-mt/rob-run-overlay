@@ -1,6 +1,7 @@
 //! Was die Suche gerade macht, als kurzer Text für die Anzeige im Spiel.
 
 use crate::inventar::Lage;
+use crate::sprache::Sprache;
 use std::time::{Duration, Instant};
 
 /// So lange muss etwas anhalten, bevor es angezeigt wird. Sonst zappelt der Text bei jedem Tooltip.
@@ -16,18 +17,19 @@ pub enum Status {
 }
 
 impl Status {
-    pub fn text(&self) -> String {
+    pub fn text(&self, s: Sprache) -> String {
         let anzahl = |n: usize| match n {
-            0 => "keine Tisch-Items".to_string(),
-            1 => "1 Tisch-Item".to_string(),
-            _ => format!("{n} Tisch-Items"),
+            0 => s.von(("keine Tisch-Items", "no table items")).to_string(),
+            1 => s.von(("1 Tisch-Item", "1 table item")).to_string(),
+            _ => format!("{n} {}", s.von(("Tisch-Items", "table items"))),
         };
+        let (scannt, fertig) = s.von((("Scannt …", "Fertig"), ("Scanning …", "Done")));
         match *self {
-            Status::Scannt(0) => "Scannt …".to_string(),
-            Status::Scannt(n) => format!("Scannt … {}", anzahl(n)),
-            Status::KeinInventar => "Kein Inventar erkannt".to_string(),
-            Status::Fertig { items, unklar: 0 } => format!("Fertig: {}", anzahl(items)),
-            Status::Fertig { items, unklar } => format!("Fertig: {}, {unklar} unklar", anzahl(items)),
+            Status::Scannt(0) => scannt.to_string(),
+            Status::Scannt(n) => format!("{scannt} {}", anzahl(n)),
+            Status::KeinInventar => s.von(("Kein Inventar erkannt", "No inventory found")).to_string(),
+            Status::Fertig { items, unklar: 0 } => format!("{fertig}: {}", anzahl(items)),
+            Status::Fertig { items, unklar } => format!("{fertig}: {}, {unklar} {}", anzahl(items), s.von(("unklar", "unclear"))),
         }
     }
 
@@ -129,8 +131,10 @@ mod tests {
 
     #[test]
     fn texte() {
-        assert_eq!(Status::Scannt(0).text(), "Scannt …");
-        assert_eq!(Status::Fertig { items: 1, unklar: 0 }.text(), "Fertig: 1 Tisch-Item");
-        assert_eq!(Status::Fertig { items: 0, unklar: 2 }.text(), "Fertig: keine Tisch-Items, 2 unklar");
+        let texte = |s: Status| Sprache::ALLE.map(|sprache| s.text(sprache));
+        assert_eq!(texte(Status::Scannt(0)), ["Scannt …", "Scanning …"]);
+        assert_eq!(texte(Status::Scannt(7)), ["Scannt … 7 Tisch-Items", "Scanning … 7 table items"]);
+        assert_eq!(texte(Status::Fertig { items: 1, unklar: 0 }), ["Fertig: 1 Tisch-Item", "Done: 1 table item"]);
+        assert_eq!(texte(Status::Fertig { items: 0, unklar: 2 }), ["Fertig: keine Tisch-Items, 2 unklar", "Done: no table items, 2 unclear"]);
     }
 }

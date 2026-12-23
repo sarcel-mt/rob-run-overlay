@@ -17,6 +17,8 @@ mod inventar;
 mod bild;
 #[path = "../src/raster.rs"]
 mod raster;
+#[path = "../src/sprache.rs"]
+mod sprache;
 #[path = "../src/status.rs"]
 mod status;
 

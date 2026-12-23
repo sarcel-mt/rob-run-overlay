@@ -15,7 +15,7 @@ No more tabbing out to a wiki, no more selling the one lighter you were missing.
 - **Automatic.** Open your bag, a safe or the fence. The green marks appear by themselves, usually in under half a second.
 - **Knows all 34 sets.** Green means keep it for the table. No colour means the table does not need it, or the overlay is not sure.
 - **Tells you what it is doing.** A small bar at the top shows whether it is scanning, done or unsure. F10 scans again from scratch.
-- **Works in every game language.** It compares icons, not text.
+- **Works in every game language.** It compares icons, not text. The overlay itself is available in English and German.
 - **Small.** One exe of about 2 MB, written in Rust. No installer, no account, no internet connection.
 
 ## Get started
@@ -32,17 +32,18 @@ No more tabbing out to a wiki, no more selling the one lighter you were missing.
 
 You can change all three keys in the window:
 
-<img src="docs/window.png" width="440" alt="The overlay window with live status, hotkeys and switches">
+<img src="docs/window.png" width="440" alt="The overlay window with live status, hotkeys, switches and language">
 
-The overlay itself is in German for now. These are the words you will see in the game:
+The overlay speaks **English and German**. It starts in German on a German Windows and in English everywhere else. You can switch at any time in the last row under "Display".
 
-| German | English |
+What the bar at the top of the game tells you:
+
+| Text | Meaning |
 |---|---|
-| Scannt … | Scanning |
-| Fertig: 26 Tisch-Items | Done, 26 items for the table |
-| 2 unklar | 2 items it is not sure about |
-| Kein Inventar erkannt | No inventory found |
-| neu scannen | Scan again |
+| Scanning … | Still looking |
+| Done: 26 table items | This many items are marked green |
+| 2 unclear | Two items it is not sure about, they stay unmarked |
+| No inventory found | The mouse cursor is visible, but no inventory is open |
 
 ## Can I get banned?
 
@@ -75,7 +76,7 @@ Try it on a screenshot without starting the game:
 rob-run-overlay.exe --inventar screenshot.png --aus result.bmp
 ```
 
-New sets after a game update go into [`src/daten.rs`](src/daten.rs). Pull requests are welcome.
+New sets after a game update go into [`src/daten.rs`](src/daten.rs). Every text in the window is written as a (German, English) pair right where it is used, see [`src/sprache.rs`](src/sprache.rs). Pull requests are welcome.
 
 ## Credits
 

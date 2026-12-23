@@ -3,6 +3,7 @@
 use crate::anzeige::{farbe, Flaeche, Rgb, Zeichner, GRUEN, HELL};
 use crate::bild::Kasten;
 use crate::einstellungen::Einstellungen;
+use crate::sprache::Sprache;
 use std::cell::RefCell;
 use windows::core::{w, Result, PCWSTR};
 use windows::Win32::Foundation::{BOOL, COLORREF, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -59,13 +60,16 @@ const SATT: Rgb = (0.133, 0.773, 0.337);
 
 // Alle Maße gelten bei 100 % Skalierung.
 const BREITE: f32 = 440.0;
-const HOEHE: f32 = 484.0;
+const HOEHE: f32 = 526.0;
 const RAND: f32 = 20.0;
 const ZEILE: f32 = 42.0;
 const OBEN: Kasten = Kasten { x: RAND, y: 16.0, b: BREITE - 2.0 * RAND, h: 68.0 };
 const TASTEN_Y: f32 = 124.0;
 const SCHALTER_Y: f32 = 288.0;
-const UNTEN_Y: f32 = 430.0;
+/// Zeile unter den Schaltern: der Umschalter für die Sprache
+const SPRACHE_Y: f32 = SCHALTER_Y + 3.0 * ZEILE;
+const SPRACHE: Kasten = Kasten { x: BREITE - RAND - 14.0 - 160.0, y: SPRACHE_Y + 7.0, b: 160.0, h: 28.0 };
+const UNTEN_Y: f32 = 472.0;
 
 /// Anfang der Meldung und der Platz bis zum Knopf daneben
 const MELDUNG_X: f32 = OBEN.x + 36.0;
@@ -74,8 +78,25 @@ const NEU_X: f32 = BREITE - RAND - 14.0 - NEU_B;
 #[cfg(test)]
 pub const MELDUNG_PLATZ: f32 = NEU_X - 10.0 - MELDUNG_X;
 
-const TASTEN: [&str; 3] = ["Grüne Tisch-Items an/aus", "Scan neu starten", "Dieses Fenster zeigen/ausblenden"];
-const SCHALTER: [&str; 3] = ["Tisch-Items grün markieren", "Scan-Status oben im Spiel zeigen", "Nur suchen, wenn der Mauszeiger zu sehen ist"];
+const TASTEN: [(&str, &str); 3] = [
+    ("Grüne Tisch-Items an/aus", "Green table items on/off"),
+    ("Scan neu starten", "Start a new scan"),
+    ("Dieses Fenster zeigen/ausblenden", "Show/hide this window"),
+];
+const SCHALTER: [(&str, &str); 3] = [
+    ("Tisch-Items grün markieren", "Mark table items green"),
+    ("Scan-Status oben im Spiel zeigen", "Show scan status at the top of the game"),
+    ("Nur suchen, wenn der Mauszeiger zu sehen ist", "Only scan while the mouse cursor is visible"),
+];
+const TASTE_WARTET: (&str, &str) = ("F-Taste drücken …", "Press an F key …");
+
+pub fn titel(s: Sprache) -> PCWSTR {
+    s.von((w!("Overlay für ROB RUN"), w!("Overlay for ROB RUN")))
+}
+
+fn belegt_text(s: Sprache, taste: u8) -> String {
+    format!("F{taste} {}", s.von(("ist belegt", "is taken")))
+}
 
 fn taste(e: &mut Einstellungen, nr: usize) -> &mut u8 {
     match nr {
@@ -107,6 +128,7 @@ enum Knopf {
     NeuScannen,
     Taste(usize),
     Schalter(usize),
+    Sprache(Sprache),
     Beenden,
     Ausblenden,
 }
@@ -117,6 +139,8 @@ fn knoepfe() -> Vec<(Knopf, Kasten)> {
     let mut aus = vec![(Knopf::NeuScannen, Kasten { x: NEU_X, y: OBEN.y + 17.0, b: NEU_B, h: 34.0 })];
     aus.extend((0..TASTEN.len()).map(|i| (Knopf::Taste(i), zeile(TASTEN_Y, i))));
     aus.extend((0..SCHALTER.len()).map(|i| (Knopf::Schalter(i), zeile(SCHALTER_Y, i))));
+    let halb = SPRACHE.b / 2.0;
+    aus.extend(Sprache::ALLE.into_iter().enumerate().map(|(i, s)| (Knopf::Sprache(s), Kasten { x: SPRACHE.x + i as f32 * halb, b: halb, ..SPRACHE })));
     aus.push((Knopf::Beenden, Kasten { x: RAND, y: UNTEN_Y, b: 146.0, h: 36.0 }));
     aus.push((Knopf::Ausblenden, Kasten { x: BREITE - RAND - 130.0, y: UNTEN_Y, b: 130.0, h: 36.0 }));
     aus
@@ -206,6 +230,7 @@ impl Zustand {
         let Some(z) = &self.zeichner else {
             return Zeichner::neu()?.male(b, h, skala, |_| Ok(()));
         };
+        let sprache = self.einstellungen.sprache;
         z.male(b, h, skala, |ziel| {
             let links = |t: &str, groesse: f32, fett: bool, x: f32, mitte: f32, f: Rgb| -> Result<f32> {
                 let dicke = if fett { DWRITE_FONT_WEIGHT_SEMI_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL };
@@ -223,17 +248,23 @@ impl Zustand {
                 links(&m.unten, 12.5, false, MELDUNG_X, OBEN.y + 46.0, GEDIMMT)?;
             }
 
-            for (titel, y, hilfe) in [("Tasten", TASTEN_Y, "Zum Ändern anklicken"), ("Anzeige", SCHALTER_Y, "")] {
-                links(titel, 13.0, true, RAND + 2.0, y - 14.0, HELL)?;
-                let (l, tb, th) = z.text(hilfe, 12.0, DWRITE_FONT_WEIGHT_NORMAL, BREITE)?;
+            let gruppen = [
+                (("Tasten", "Hotkeys"), TASTEN_Y, 3.0, ("Zum Ändern anklicken", "Click to change")),
+                (("Anzeige", "Display"), SCHALTER_Y, 4.0, ("", "")),
+            ];
+            for (titel, y, zeilen, hilfe) in gruppen {
+                links(sprache.von(titel), 13.0, true, RAND + 2.0, y - 14.0, HELL)?;
+                let (l, tb, th) = z.text(sprache.von(hilfe), 12.0, DWRITE_FONT_WEIGHT_NORMAL, BREITE)?;
                 z.schreibe(ziel, &l, BREITE - RAND - 2.0 - tb, y - 14.0 - th / 2.0, farbe(GEDIMMT, 1.0))?;
-                z.kasten(ziel, &Kasten { x: RAND, y, b: BREITE - 2.0 * RAND, h: 3.0 * ZEILE }, 10.0, farbe(KARTE, 1.0))?;
+                z.kasten(ziel, &Kasten { x: RAND, y, b: BREITE - 2.0 * RAND, h: zeilen * ZEILE }, 10.0, farbe(KARTE, 1.0))?;
             }
+            links(sprache.von(("Sprache", "Language")), 14.0, false, RAND + 14.0, SPRACHE_Y + ZEILE / 2.0, HELL)?;
+            z.kasten(ziel, &SPRACHE, 7.0, farbe(GRUND, 1.0))?;
             for (knopf, k) in knoepfe() {
                 self.knopf(z, ziel, knopf, &k)?;
             }
-            for y in [TASTEN_Y, SCHALTER_Y] {
-                for i in 1..3 {
+            for (_, y, zeilen, _) in gruppen {
+                for i in 1..zeilen as usize {
                     let linie = Kasten { x: RAND + 14.0, y: y + i as f32 * ZEILE - 0.5, b: BREITE - 2.0 * RAND - 28.0, h: 1.0 };
                     z.kasten(ziel, &linie, 0.0, farbe(LINIE, 1.0))?;
                 }
@@ -262,12 +293,13 @@ impl Zustand {
             z.schreibe(ziel, &l, k.x + 14.0, mitte - th / 2.0, farbe(HELL, 1.0))
         };
         let mut e = self.einstellungen.clone();
+        let sprache = e.sprache;
         match knopf {
             Knopf::NeuScannen | Knopf::Beenden | Knopf::Ausblenden => {
                 let (text, grund, schrift) = match knopf {
-                    Knopf::NeuScannen => ("Neu scannen", SATT, GRUND),
-                    Knopf::Beenden => ("Overlay beenden", KARTE, HELL),
-                    _ => ("Ausblenden", KARTE, HELL),
+                    Knopf::NeuScannen => (("Neu scannen", "Scan again"), SATT, GRUND),
+                    Knopf::Beenden => (("Overlay beenden", "Quit overlay"), KARTE, HELL),
+                    _ => (("Ausblenden", "Hide"), KARTE, HELL),
                 };
                 // Unter der Maus etwas heller, beim Drücken etwas dunkler
                 let hell = if drueckt { 0.88 } else if hebt { 1.18 } else { 1.0 };
@@ -277,15 +309,15 @@ impl Zustand {
                     let innen = Kasten { x: k.x + 0.5, y: k.y + 0.5, b: k.b - 1.0, h: k.h - 1.0 };
                     z.rahmen(ziel, &innen, 7.5, 1.0, farbe(LINIE, 1.0))?;
                 }
-                mittig(text, k, 13.5, schrift)
+                mittig(sprache.von(text), k, 13.5, schrift)
             }
             Knopf::Taste(nr) => {
-                zeile(TASTEN[nr])?;
+                zeile(sprache.von(TASTEN[nr]))?;
                 let wert = *taste(&mut e, nr);
                 let (text, breit, f) = if self.wartet == Some(nr) {
-                    ("F-Taste drücken …".to_string(), 132.0, GRUEN)
+                    (sprache.von(TASTE_WARTET).to_string(), 132.0, GRUEN)
                 } else if self.belegt.contains(&wert) {
-                    (format!("F{wert} ist belegt"), 104.0, ORANGE)
+                    (belegt_text(sprache, wert), 104.0, ORANGE)
                 } else {
                     (format!("F{wert}"), 48.0, HELL)
                 };
@@ -296,12 +328,20 @@ impl Zustand {
                 mittig(&text, &feld, 13.0, f)
             }
             Knopf::Schalter(nr) => {
-                zeile(SCHALTER[nr])?;
+                zeile(sprache.von(SCHALTER[nr]))?;
                 let an = *schalter(&mut e, nr);
                 let bahn = Kasten { x: k.x + k.b - 14.0 - 40.0, y: mitte - 11.0, b: 40.0, h: 22.0 };
                 z.kasten(ziel, &bahn, 11.0, farbe(if an { SATT } else { LINIE }, 1.0))?;
                 let punkt = Kasten { x: if an { bahn.x + 21.0 } else { bahn.x + 3.0 }, y: bahn.y + 3.0, b: 16.0, h: 16.0 };
                 z.kasten(ziel, &punkt, 8.0, farbe(if an { (1.0, 1.0, 1.0) } else { GEDIMMT }, 1.0))
+            }
+            Knopf::Sprache(s) => {
+                let gewaehlt = s == sprache;
+                if gewaehlt || hebt {
+                    let innen = Kasten { x: k.x + 3.0, y: k.y + 3.0, b: k.b - 6.0, h: k.h - 6.0 };
+                    z.kasten(ziel, &innen, 5.0, farbe(if gewaehlt { SATT } else { HEBEN }, 1.0))?;
+                }
+                mittig(s.name(), k, 12.5, if gewaehlt { GRUND } else { GEDIMMT })
             }
         }
     }
@@ -356,7 +396,7 @@ pub fn erstellen(instanz: HMODULE, rueckruf: Rueckruf) -> Result<HWND> {
             ..Default::default()
         });
         let m = bevorzugter_monitor();
-        let titel = w!("Overlay für ROB RUN");
+        let titel = titel(einstellungen().sprache);
         let fenster = CreateWindowExW(WINDOW_EX_STYLE(0), KLASSE, titel, STIL, m.left, m.top, 100, 100, None, None, instanz, None)?;
         // Dunkle Titelleiste in der Farbe des Fensters. Älteres Windows ignoriert das.
         let ton = |f: Rgb| COLORREF((f.0 * 255.0) as u32 | ((f.1 * 255.0) as u32) << 8 | ((f.2 * 255.0) as u32) << 16);
@@ -420,6 +460,13 @@ fn druecke(fenster: HWND, knopf: Knopf) {
                 *s = !*s;
                 true
             });
+            melde(Ereignis::Geaendert);
+        }
+        Knopf::Sprache(s) => {
+            aendere(|z| setze(&mut z.einstellungen.sprache, s));
+            unsafe {
+                let _ = SetWindowTextW(fenster, titel(s));
+            }
             melde(Ereignis::Geaendert);
         }
         Knopf::Beenden => melde(Ereignis::Beenden),
@@ -580,6 +627,7 @@ pub fn bediene_zum_test(fenster: HWND) {
     taste(VK_ESCAPE, WM_KEYDOWN);
     klick(Knopf::Schalter(1));
     klick(Knopf::NeuScannen);
+    klick(Knopf::Sprache(einstellungen().sprache.von((Sprache::Englisch, Sprache::Deutsch))));
     // Mit der Tastatur zum letzten Schalter (siebter Knopf) und umschalten
     for _ in 0..7 {
         taste(VK_TAB, WM_KEYDOWN);
@@ -605,6 +653,28 @@ mod tests {
             }
         }
         assert_eq!(knopf_bei(1.0, 1.0), None);
+    }
+
+    #[test]
+    fn texte_passen_in_beiden_sprachen() {
+        let z = Zeichner::neu().unwrap();
+        let breite = |t: &str, groesse: f32, fett: bool| {
+            let dicke = if fett { DWRITE_FONT_WEIGHT_SEMI_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL };
+            z.text(t, groesse, dicke, 1000.0).unwrap().1
+        };
+        let passt = |t: &str, groesse: f32, fett: bool, platz: f32| {
+            let b = breite(t, groesse, fett);
+            assert!(b <= platz, "{t} braucht {b}, Platz ist {platz}");
+        };
+        let zeile = BREITE - 2.0 * RAND - 28.0;
+        for s in Sprache::ALLE {
+            // Neben der Zeile steht das Feld für die Taste oder der Schalter.
+            TASTEN.iter().for_each(|t| passt(s.von(*t), 14.0, false, zeile - 132.0 - 8.0));
+            SCHALTER.iter().for_each(|t| passt(s.von(*t), 14.0, false, zeile - 40.0 - 8.0));
+            passt(s.von(TASTE_WARTET), 13.0, true, 132.0 - 12.0);
+            passt(&belegt_text(s, 12), 13.0, true, 104.0 - 12.0);
+            passt(s.name(), 12.5, true, SPRACHE.b / 2.0 - 16.0);
+        }
     }
 
     #[test]

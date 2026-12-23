@@ -1,9 +1,9 @@
 [package]
 name = "rob-run-overlay"
-version = "1.0.0"
+version = "1.1.0"
 license = "MIT"
 edition = "2021"
-description = "Overlay für ROB RUN: markiert im Inventar die Items für den Collection Table"
+description = "Overlay for ROB RUN that highlights every Collection Table item in your inventory"
 
 [dependencies.windows]
 version = "0.58"
@@ -15,6 +15,7 @@ features = [
     "Storage",
     "Storage_Streams",
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_Graphics_Direct2D",
     "Win32_Graphics_Direct2D_Common",
     "Win32_Graphics_DirectWrite",

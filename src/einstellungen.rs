@@ -1,5 +1,6 @@
 //! Einstellungen, gespeichert als einfache Textdatei neben der exe.
 
+use crate::sprache::Sprache;
 use std::path::PathBuf;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -14,6 +15,7 @@ pub struct Einstellungen {
     pub status: bool,
     /// Nur bei sichtbarem Mauszeiger suchen (also in Menüs)
     pub nur_mit_zeiger: bool,
+    pub sprache: Sprache,
 }
 
 impl Default for Einstellungen {
@@ -25,6 +27,7 @@ impl Default for Einstellungen {
             inventar: true,
             status: true,
             nur_mit_zeiger: true,
+            sprache: Sprache::default(),
         }
     }
 }
@@ -42,13 +45,14 @@ fn taste(wert: &str) -> Option<u8> {
 impl Einstellungen {
     pub fn als_text(&self) -> String {
         format!(
-            "taste_menue=F{}\ntaste_inventar=F{}\ntaste_neu=F{}\ntisch_gruen={}\nscan_status={}\nnur_mit_mauszeiger={}\n",
+            "taste_menue=F{}\ntaste_inventar=F{}\ntaste_neu=F{}\ntisch_gruen={}\nscan_status={}\nnur_mit_mauszeiger={}\nsprache={}\n",
             self.taste_menue,
             self.taste_inventar,
             self.taste_neu,
             u8::from(self.inventar),
             u8::from(self.status),
             u8::from(self.nur_mit_zeiger),
+            self.sprache.kuerzel(),
         )
     }
 
@@ -66,6 +70,7 @@ impl Einstellungen {
                 "scan_status" => e.status = wert.trim() != "0",
                 "tisch_gruen" => e.inventar = wert.trim() != "0",
                 "nur_mit_mauszeiger" => e.nur_mit_zeiger = wert.trim() != "0",
+                "sprache" => e.sprache = Sprache::aus_kuerzel(wert).unwrap_or(e.sprache),
                 _ => {}
             }
         }
@@ -91,20 +96,23 @@ mod tests {
 
     #[test]
     fn hin_und_zurueck() {
-        let e = Einstellungen {
-            taste_menue: 1,
-            taste_inventar: 3,
-            taste_neu: 4,
-            inventar: false,
-            status: false,
-            nur_mit_zeiger: false,
-        };
-        assert_eq!(Einstellungen::aus_text(&e.als_text()), e);
+        for sprache in Sprache::ALLE {
+            let e = Einstellungen {
+                taste_menue: 1,
+                taste_inventar: 3,
+                taste_neu: 4,
+                inventar: false,
+                status: false,
+                nur_mit_zeiger: false,
+                sprache,
+            };
+            assert_eq!(Einstellungen::aus_text(&e.als_text()), e);
+        }
     }
 
     #[test]
     fn alte_und_kaputte_zeilen_werden_ignoriert() {
-        let e = Einstellungen::aus_text("ruf=3\naktiv=1,-,9,-\nunsinn\ntaste_scan=F8\ntaste_neu=F44\n");
+        let e = Einstellungen::aus_text("ruf=3\naktiv=1,-,9,-\nunsinn\ntaste_scan=F8\ntaste_neu=F44\nsprache=fr\n");
         assert_eq!(e, Einstellungen::default());
     }
 }

@@ -4,7 +4,7 @@
 
 Färbt im offenen Inventar alle Items grün, die in ein Set für den Collection Table gehören. Alles andere bleibt ohne Farbe.
 
-![Ein Tresor in ROB RUN, alle Items für den Collection Table sind grün markiert](docs/inventory.png)
+![Ein Tresor in ROB RUN, alle Items für den Collection Table sind grün markiert](docs/inventory.de.png)
 
 ## Benutzen
 
@@ -22,11 +22,12 @@ ROB RUN sollte im randlosen Fenster laufen. Die Sprache des Spiels ist egal.
 
 ## Das Fenster (F9)
 
-<img src="docs/window.png" width="440" alt="Das Fenster des Overlays">
+<img src="docs/window.de.png" width="440" alt="Das Fenster des Overlays">
 
 - Oben steht, was das Overlay gerade macht. Daneben startet „Neu scannen“ den Scan von vorn, wie F10.
 - Taste ändern: Zeile anklicken und eine Taste von F1 bis F12 drücken, Esc bricht ab. Ist die Taste schon für etwas anderes da, tauschen die beiden. Steht „ist belegt“ in Orange da, benutzt ein anderes Programm die Taste, dann nimm eine andere.
 - Die drei Schalter wirken sofort und bleiben gespeichert.
+- Sprache: Deutsch oder Englisch, umschalten geht jederzeit. Beim ersten Start richtet sie sich nach Windows.
 - „Ausblenden“ und das X lassen das Overlay weiterlaufen. „Overlay beenden“ macht es ganz aus.
 
 ## Was oben im Bild steht

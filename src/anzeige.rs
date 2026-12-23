@@ -2,6 +2,7 @@
 
 use crate::bild::{Bild, Kasten};
 use crate::inventar::Marke;
+use crate::sprache::Sprache;
 use crate::status::Status;
 use windows::core::{w, Result};
 use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
@@ -34,6 +35,7 @@ pub struct Szene {
     pub status: Option<Status>,
     /// Nummer der F-Taste für einen neuen Scan
     pub taste_neu: u8,
+    pub sprache: Sprache,
 }
 
 /// Fertig gezeichnetes Bild mit Alphakanal.
@@ -297,16 +299,16 @@ impl Zeichner {
                 self.kasten(ziel, &k, 6.0 * s, farbe(GRUND, 0.92))?;
                 self.schreibe(ziel, &l, k.x + 14.0 * s, k.y + 7.0 * s, farbe(HELL, 1.0))?;
             } else if let Some(status) = &szene.status {
-                self.status(ziel, status, szene.taste_neu, s, b, oben)?;
+                self.status(ziel, status, szene, s, b, oben)?;
             }
             Ok(())
         })
     }
 
     /// Kleine Leiste: farbiger Punkt, Status und die Taste für einen neuen Scan.
-    fn status(&self, ziel: &ID2D1DCRenderTarget, status: &Status, taste: u8, s: f32, b: f32, y: f32) -> Result<()> {
-        let (l, tb, th) = self.text(&status.text(), 13.0 * s, DWRITE_FONT_WEIGHT_NORMAL, b * 0.7)?;
-        let (neu, nb, _) = self.text(&format!("F{taste}: neu scannen"), 13.0 * s, DWRITE_FONT_WEIGHT_NORMAL, b * 0.7)?;
+    fn status(&self, ziel: &ID2D1DCRenderTarget, status: &Status, szene: &Szene, s: f32, b: f32, y: f32) -> Result<()> {
+        let (l, tb, th) = self.text(&status.text(szene.sprache), 13.0 * s, DWRITE_FONT_WEIGHT_NORMAL, b * 0.7)?;
+        let (neu, nb, _) = self.text(&format!("F{}: {}", szene.taste_neu, szene.sprache.von(("neu scannen", "scan again"))), 13.0 * s, DWRITE_FONT_WEIGHT_NORMAL, b * 0.7)?;
         let (rand, punkt, luft) = (10.0 * s, 8.0 * s, 7.0 * s);
         let breite = (2.0 * rand + punkt + luft + tb + 2.0 * luft + nb).ceil();
         let k = Kasten { x: ((b - breite) / 2.0).round(), y, b: breite, h: (th + 8.0 * s).ceil() };

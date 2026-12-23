@@ -14,10 +14,11 @@ mod fenster;
 mod icons;
 mod inventar;
 mod raster;
+mod sprache;
 mod status;
 mod test_modus;
 
-use windows::core::{w, HSTRING};
+use windows::core::HSTRING;
 use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR};
 
@@ -27,20 +28,22 @@ fn main() {
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let wert = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).map(String::as_str);
+    let gewuenscht = || wert("--sprache").and_then(sprache::Sprache::aus_kuerzel).unwrap_or_default();
     let ergebnis = if let Some(bild) = wert("--inventar") {
-        test_modus::inventar(bild, wert("--spiel"), wert("--aus"))
+        test_modus::inventar(bild, wert("--spiel"), wert("--aus"), gewuenscht())
     } else if let Some(aus) = wert("--fenster-bild") {
-        test_modus::fenster_bild(aus)
+        test_modus::fenster_bild(aus, gewuenscht())
     } else {
         app::starten(wert("--probe"))
     };
     if let Err(e) = ergebnis {
-        let text = format!("Das Overlay konnte nicht starten.\n\n{e}");
+        let sprache = einstellungen::Einstellungen::laden().sprache;
+        let text = format!("{}\n\n{e}", sprache.von(("Das Overlay konnte nicht starten.", "The overlay could not start.")));
         if wert("--inventar").is_some() {
             println!("{text}");
         } else {
             unsafe {
-                MessageBoxW(None, &HSTRING::from(text), w!("Overlay für ROB RUN"), MB_ICONERROR);
+                MessageBoxW(None, &HSTRING::from(text), fenster::titel(sprache), MB_ICONERROR);
             }
         }
         std::process::exit(1);

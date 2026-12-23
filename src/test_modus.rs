@@ -1,12 +1,14 @@
 //! Testmodus: prüft Erkennung und Fenster ohne das Spiel.
 
-use crate::anzeige::{Flaeche, Szene, Zeichner, GRUEN};
+use crate::anzeige::{Flaeche, Szene, Zeichner};
+use crate::app;
 use crate::bild::Bild;
 use crate::daten::ITEMS;
 use crate::einstellungen::Einstellungen;
 use crate::fenster;
 use crate::icons;
 use crate::inventar::Sucher;
+use crate::sprache::Sprache;
 use crate::status::Status;
 use std::path::Path;
 use std::time::Instant;
@@ -29,9 +31,9 @@ fn mit_overlay(bild: &Bild, f: &Flaeche) -> Bild {
     Bild { px, ..*bild }
 }
 
-/// `--inventar screenshot.png [--spiel 1920x1080] [--aus ergebnis.bmp]` markiert die Items. Die
-/// Spielgröße ist nur nötig, wenn das Bild ein Ausschnitt ist.
-pub fn inventar(pfad: &str, spiel: Option<&str>, aus: Option<&str>) -> Result<()> {
+/// `--inventar screenshot.png [--spiel 1920x1080] [--aus ergebnis.bmp] [--sprache en]` markiert die
+/// Items. Die Spielgröße ist nur nötig, wenn das Bild ein Ausschnitt ist.
+pub fn inventar(pfad: &str, spiel: Option<&str>, aus: Option<&str>, sprache: Sprache) -> Result<()> {
     unsafe {
         let _ = AttachConsole(ATTACH_PARENT_PROCESS);
         let _ = RoInitialize(RO_INIT_MULTITHREADED);
@@ -52,12 +54,12 @@ pub fn inventar(pfad: &str, spiel: Option<&str>, aus: Option<&str>) -> Result<()
         }
     }
     let status = Status::Fertig { items: marken.len(), unklar: sucher.lage().unklar };
-    println!("{}x{} · {} Items markiert · erstes Bild {dauer} ms · {}", bild.b, bild.h, marken.len(), status.text());
+    println!("{}x{} · {} · {dauer} ms", bild.b, bild.h, status.text(sprache));
     for m in &marken {
         println!("  x={:.0} y={:.0} {:.0}x{:.0}: {}", m.ort.x, m.ort.y, m.ort.b, m.ort.h, ITEMS[m.item]);
     }
     // Gegenprobe: Auch mit den eigenen Farben auf dem Foto muss dasselbe herauskommen.
-    let szene = Szene { marken, status: Some(status), taste_neu: Einstellungen::default().taste_neu, ..Default::default() };
+    let szene = Szene { marken, status: Some(status), taste_neu: Einstellungen::default().taste_neu, sprache, ..Default::default() };
     let f = Zeichner::neu()?.zeichne(bild.b as i32, bild.h as i32, &szene)?;
     let mut foto = mit_overlay(&bild, &f);
     if let Some(aus) = aus {
@@ -66,7 +68,11 @@ pub fn inventar(pfad: &str, spiel: Option<&str>, aus: Option<&str>) -> Result<()
     f.herausrechnen(&mut foto);
     let nochmal = Sucher::default().suche(&foto, groesse);
     let gleich = szene.marken.iter().filter(|m| nochmal.iter().any(|n| n.item == m.item && (n.ort.x - m.ort.x).abs() + (n.ort.y - m.ort.y).abs() < 3.0)).count();
-    println!("Mit eigenen Farben auf dem Foto: {gleich} von {} wiedergefunden, {} neu", szene.marken.len(), nochmal.len() - gleich.min(nochmal.len()));
+    let (titel, wieder, neu) = sprache.von((
+        ("Mit eigenen Farben auf dem Foto", "wiedergefunden", "neu"),
+        ("With its own marks in the picture", "found again", "new"),
+    ));
+    println!("{titel}: {gleich}/{} {wieder}, {} {neu}", szene.marken.len(), nochmal.len() - gleich.min(nochmal.len()));
     Ok(())
 }
 
@@ -78,17 +84,18 @@ fn speichere_bmp(pfad: &Path, bild: &Bild) {
     }
     datei.extend(&bild.px);
     if let Err(f) = std::fs::write(pfad, datei) {
-        println!("Bild nicht gespeichert: {f}");
+        println!("{}: {f}", pfad.display());
     }
 }
 
-/// `--fenster-bild bild.bmp` öffnet das Einstellungsfenster außerhalb des Bildschirms, bedient es
-/// und speichert Bilder davon: vorher (auch doppelt so groß, `-200`), danach (`-bedient`) und danach
-/// bei 150 % Vergrößerung (`-150`).
-pub fn fenster_bild(aus: &str) -> Result<()> {
+/// `--fenster-bild bild.bmp [--sprache en]` öffnet das Einstellungsfenster außerhalb des Bildschirms,
+/// bedient es und speichert Bilder davon: vorher (auch doppelt so groß, `-200`), danach (`-bedient`)
+/// und danach bei 150 % Vergrößerung (`-150`). Beim Bedienen wechselt auch die Sprache.
+pub fn fenster_bild(aus: &str, sprache: Sprache) -> Result<()> {
     unsafe {
         let _ = AttachConsole(ATTACH_PARENT_PROCESS);
-        fenster::setze_einstellungen(Einstellungen::default());
+        let e = Einstellungen { sprache, ..Default::default() };
+        fenster::setze_einstellungen(e.clone());
         let f = fenster::erstellen(GetModuleHandleW(None)?, |e| {
             println!(
                 "Ereignis: {}",
@@ -101,11 +108,7 @@ pub fn fenster_bild(aus: &str) -> Result<()> {
                 }
             )
         })?;
-        fenster::setze_meldung(fenster::Meldung {
-            text: "Fertig: 26 Tisch-Items".into(),
-            unten: "Grün gehört an den Collection Table".into(),
-            farbe: GRUEN,
-        });
+        fenster::setze_meldung(app::meldung(&e, Some(Status::Fertig { items: 26, unklar: 0 }), true, false));
         SetWindowPos(f, None, -20000, 0, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)?;
         let _ = ShowWindow(f, SW_SHOWNOACTIVATE);
         let mut r = RECT::default();
