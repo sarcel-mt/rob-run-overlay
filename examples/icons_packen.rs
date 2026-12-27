@@ -105,11 +105,14 @@ fn main() -> Result<()> {
             let gespiegelt = px.chunks(*b).flat_map(|zeile| zeile.iter().rev().copied()).collect();
             fassungen.push((*b, *h, gespiegelt));
         }
+        // Manche Icons zeichnet das Spiel je nach Stückzahl anders, die weiteren heißen id-2, id-3, ...
         for ordner in weitere {
-            let pfad = format!("{ordner}\\{id}.png");
-            if std::path::Path::new(&pfad).exists() {
-                let (b, h, px) = lade(&pfad)?;
-                fassungen.push(verkleinere(b, h, &px));
+            for nummer in ["", "-2", "-3", "-4"] {
+                let pfad = format!("{ordner}\\{id}{nummer}.png");
+                if std::path::Path::new(&pfad).exists() {
+                    let (b, h, px) = lade(&pfad)?;
+                    fassungen.push(verkleinere(b, h, &px));
+                }
             }
         }
         for (b, h, px) in fassungen {

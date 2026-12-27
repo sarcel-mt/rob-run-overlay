@@ -60,7 +60,7 @@ Das Tool macht nur Screenshots vom Spielfenster und zeichnet darüber. Es liest 
 
 - Sets: games.gg, powerupgaming.co.uk (beide stimmen bei allen 34 Sets überein)
 - Icons und ihre Größe im Inventar: robrun.info, robrun-wiki.com. In der exe stecken nur stark verkleinerte Vergleichsbilder (`src/icons.bin`).
-- Fünf Items zeichnet das Spiel anders als die Icons im Netz: CollectiToy #3, CollectiToy x TA und seit Ende Dezember 2026 auch Medications, Car Parts und Carabiner Set. Ihre Vergleichsbilder sind aus eigenen Screenshots ausgeschnitten und liegen im Ordner `vorlagen`.
+- Fünf Items zeichnet das Spiel anders als die Icons im Netz: CollectiToy #3, CollectiToy x TA und seit Ende Dezember 2026 auch Medications, Car Parts und Carabiner Set. Das Carabiner Set sieht außerdem je nach Stückzahl anders aus. Die Vergleichsbilder sind aus eigenen Screenshots ausgeschnitten und liegen im Ordner `vorlagen`.
 
 ## Selbst bauen
 
