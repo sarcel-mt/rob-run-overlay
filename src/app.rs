@@ -8,6 +8,7 @@ use crate::icons;
 use crate::inventar::{Lage, Marke, Sucher};
 use crate::status::{Status, Verlauf};
 use std::cell::RefCell;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -33,8 +34,10 @@ const HK_NEU: i32 = 5;
 
 /// So lange braucht Windows höchstens, bis ein neu gezeichnetes Overlay zu sehen ist.
 const ANZEIGEDAUER: Duration = Duration::from_millis(70);
-/// Pause zwischen zwei Blicken ins Inventar
-const SUCHPAUSE: Duration = Duration::from_millis(100);
+/// Pause zwischen zwei Blicken ins Inventar, solange sich dort etwas tut
+const SUCHPAUSE: Duration = Duration::from_millis(25);
+/// Pause, wenn alles erkannt ist und gleich bleibt
+const RUHEPAUSE: Duration = Duration::from_millis(75);
 /// So lange darf der Mauszeiger kurz verschwinden, ohne dass die Farben weggehen.
 const ZEIGERLUECKE: Duration = Duration::from_millis(180);
 
@@ -74,6 +77,8 @@ struct App {
     /// Ein Bild ist noch in Arbeit
     sucht: bool,
     gesucht: Instant,
+    /// So lange dauert es bis zum nächsten Bild
+    pause: Duration,
     /// Ein Inventar könnte offen sein, es wird gesucht
     sucht_gerade: bool,
     /// Die nächste Suche vergisst alles, was schon erkannt war
@@ -248,16 +253,29 @@ impl App {
             self.suche_aus();
             self.spiel = r;
         }
-        if !self.sucht_gerade {
-            self.sucht_gerade = true;
-            let status = self.verlauf.von_vorn();
-            self.zeige(Vec::new(), status);
+        if self.sucht_gerade {
+            self.blick(&r);
+            return;
         }
-        if self.sucht || self.gesucht.elapsed() < SUCHPAUSE || self.gezeichnet.elapsed() < ANZEIGEDAUER {
+        // Gerade erst geöffnet: zuerst das Bild holen und danach den Status zeichnen. Umgekehrt müsste
+        // das Bild warten, bis der Status zu sehen ist. Beim Neuscannen kommen dagegen erst die alten
+        // Farben weg, damit das Bild sauber ist.
+        self.sucht_gerade = true;
+        self.pause = Duration::ZERO;
+        if self.zu_sehen.is_none() {
+            self.blick(&r);
+        }
+        let status = self.verlauf.von_vorn();
+        self.zeige(Vec::new(), status);
+    }
+
+    /// Schickt das nächste Bild an die Suche, sobald es Zeit dafür ist.
+    fn blick(&mut self, r: &RECT) {
+        if self.sucht || self.gesucht.elapsed() < self.pause || self.gezeichnet.elapsed() < ANZEIGEDAUER {
             return;
         }
         self.gesucht = Instant::now();
-        let Ok(mut bild) = Bild::aufnehmen(&r) else {
+        let Ok(mut bild) = Bild::aufnehmen(r) else {
             return;
         };
         if let Some(f) = &self.zu_sehen {
@@ -271,6 +289,8 @@ impl App {
     fn marken_da(&mut self, nummer: u64, marken: Vec<Marke>, lage: Lage) {
         self.sucht = false;
         if nummer == self.suche_nummer {
+            let ruhig = !lage.neu && !lage.prueft && marken == self.szene.marken;
+            self.pause = if ruhig { RUHEPAUSE } else { SUCHPAUSE };
             let status = self.verlauf.weiter(Instant::now(), lage, marken.len());
             self.zeige(marken, status);
         }
@@ -362,9 +382,18 @@ fn starte_sucher() -> Sender<Suchbild> {
             if von_vorn {
                 sucher = Sucher::default();
             }
-            let marken = sucher.suche(&bild, (bild.b as f32, bild.h as f32));
+            // Geht bei einem Bild etwas schief, fängt die Suche beim nächsten von vorn an. Das Overlay
+            // läuft dabei weiter.
+            let suche = AssertUnwindSafe(|| {
+                let marken = sucher.suche(&bild, (bild.b as f32, bild.h as f32));
+                (marken, sucher.lage())
+            });
+            let (marken, lage) = catch_unwind(suche).unwrap_or_else(|_| {
+                sucher = Sucher::default();
+                Default::default()
+            });
             if let Ok(mut m) = MARKEN.lock() {
-                *m = Some((nummer, marken, sucher.lage()));
+                *m = Some((nummer, marken, lage));
             }
             sende(WM_MARKEN);
         }
@@ -465,6 +494,7 @@ pub fn starten(probe: Option<&str>) -> Result<()> {
             suche_nummer: 0,
             sucht: false,
             gesucht: Instant::now(),
+            pause: SUCHPAUSE,
             sucht_gerade: false,
             von_vorn: false,
             verlauf: Verlauf::default(),
@@ -475,7 +505,7 @@ pub fn starten(probe: Option<&str>) -> Result<()> {
             app.tasten_anmelden();
         }
         app.fenster_takt();
-        SetTimer(overlay, TIMER_INVENTAR, 50, None);
+        SetTimer(overlay, TIMER_INVENTAR, 15, None);
         APP.with(|a| *a.borrow_mut() = Some(app));
         if !probe {
             fenster::zeigen(fenster);

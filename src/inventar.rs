@@ -28,6 +28,27 @@ pub struct Lage {
     pub neu: bool,
 }
 
+/// Ganz oben und unten verdecken große Items manchmal fast alle Striche. Ist in so einer Reihe ein
+/// Item sicher zu erkennen, gehört sie trotzdem zum Inventar.
+fn mit_randreihen(bild: &Bild, g: &Grau, stand: Stand) -> Stand {
+    let r = stand.raster;
+    let (oben, unten) = raster::moegliche_reihen(g, &r);
+    if oben + unten == 0 {
+        return stand;
+    }
+    let probe = Stand::neu(bild, g, Raster { y: r.y - oben as f32 * r.abstand, zeilen: r.zeilen + oben + unten, ..r }, Some(&stand));
+    let (mut von, mut bis) = (oben, oben + r.zeilen);
+    for f in probe.items().iter().filter(|f| f.sicher() && f.fehler < 0.45) {
+        von = von.min(f.zeile);
+        bis = bis.max(f.zeile + f.hoch);
+    }
+    if (von, bis) == (oben, oben + r.zeilen) {
+        return stand;
+    }
+    let r = probe.raster;
+    Stand::neu(bild, g, Raster { y: r.y + von as f32 * r.abstand, zeilen: bis - von, ..r }, Some(&probe))
+}
+
 #[derive(Default)]
 pub struct Sucher {
     staende: Vec<Stand>,
@@ -84,7 +105,18 @@ impl Sucher {
             }
         }
         self.neu = ziele.iter().any(|(_, alt)| alt.is_none());
-        self.staende = ziele.into_iter().map(|(r, alt)| Stand::neu(bild, &g, r, alt.as_ref())).collect();
+        self.staende = ziele
+            .into_iter()
+            .map(|(r, alt)| {
+                let bekannt = alt.as_ref().is_some_and(|a| a.raster.zeilen == r.zeilen);
+                let stand = Stand::neu(bild, &g, r, alt.as_ref());
+                if bekannt {
+                    stand
+                } else {
+                    mit_randreihen(bild, &g, stand)
+                }
+            })
+            .collect();
         self.marken()
     }
 

@@ -9,7 +9,7 @@ Färbt im offenen Inventar alle Items grün, die in ein Set für den Collection 
 ## Benutzen
 
 1. `ROB-RUN-Overlay.exe` [herunterladen](../../releases/latest) und starten. Windows warnt vielleicht, weil die Datei nicht signiert ist. Läuft noch eine ältere Version, wird sie automatisch ersetzt.
-2. Im Spiel das Inventar, eine Kiste oder den Hehler öffnen. Die Farben erscheinen von selbst, meistens in weniger als einer halben Sekunde.
+2. Im Spiel das Inventar, eine Kiste oder den Hehler öffnen. Die Farben erscheinen von selbst, meistens in wenigen Zehntelsekunden.
 3. Oben im Bild steht, was der Scan gerade macht. Fehlt etwas, F10 drücken: Dann wird alles noch einmal von vorn gescannt.
 
 | Taste | Wirkung |
@@ -56,11 +56,11 @@ Das Tool macht nur Screenshots vom Spielfenster und zeichnet darüber. Es liest 
 
 ## Datenstand
 
-22.12.2026, aus Community-Quellen. Kommen mit einem Spiel-Update neue Sets dazu, gehören sie in `src/daten.rs`.
+27.12.2026, aus Community-Quellen. Kommen mit einem Spiel-Update neue Sets dazu, gehören sie in `src/daten.rs`.
 
 - Sets: games.gg, powerupgaming.co.uk (beide stimmen bei allen 34 Sets überein)
 - Icons und ihre Größe im Inventar: robrun.info, robrun-wiki.com. In der exe stecken nur stark verkleinerte Vergleichsbilder (`src/icons.bin`).
-- Zwei Figuren (CollectiToy #3 und CollectiToy x TA) zeichnet das Spiel anders als die Icons im Netz. Ihre Vergleichsbilder sind aus eigenen Screenshots ausgeschnitten und liegen im Ordner `vorlagen`.
+- Fünf Items zeichnet das Spiel anders als die Icons im Netz: CollectiToy #3, CollectiToy x TA und seit Ende Dezember 2026 auch Medications, Car Parts und Carabiner Set. Ihre Vergleichsbilder sind aus eigenen Screenshots ausgeschnitten und liegen im Ordner `vorlagen`.
 
 ## Selbst bauen
 

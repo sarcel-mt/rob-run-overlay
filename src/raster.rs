@@ -59,25 +59,35 @@ impl Grau {
     }
 }
 
-/// Wie deutlich ein Pixel heller oder dunkler ist als beide Nachbarn im Abstand `schritt`.
-fn grat(g: &Grau, i: usize, schritt: usize) -> i32 {
-    let v = g.px[i];
-    let (l, r) = (v - g.px[i - schritt], v - g.px[i + schritt]);
-    let staerke = l.min(r).max((-l).min(-r)) as i32;
+/// Wie deutlich ein Pixel heller oder dunkler ist als seine beiden Nachbarn. Ohne Verzweigung, damit
+/// der Prozessor viele Punkte auf einmal rechnen kann.
+#[inline(always)]
+fn grat(v: i16, l: i16, r: i16) -> i16 {
+    let (dl, dr) = (v - l, v - r);
+    let staerke = dl.min(dr).max((-dl).min(-dr)).min(12);
     if staerke < 3 {
         0
     } else {
-        staerke.min(12)
+        staerke
     }
 }
 
 /// Summe der Grate je Bildspalte innerhalb der Zeilen y0..y1.
 fn spaltenprofil(g: &Grau, d: usize, y0: usize, y1: usize) -> Vec<f32> {
     let mut v = vec![0i32; g.b];
-    for y in y0..y1 {
-        let zeile = y * g.b;
-        for x in d..g.b - d {
-            v[x] += grat(g, zeile + x, d);
+    let innen = g.b - 2 * d;
+    let mut teil = vec![0i16; innen];
+    // In i16 passen gut 2700 Zeilen, deshalb zwischendurch umladen.
+    for block in (y0..y1).step_by(1024) {
+        teil.fill(0);
+        for y in block..(block + 1024).min(y1) {
+            let zeile = &g.px[y * g.b..(y + 1) * g.b];
+            for (((s, &m), &l), &r) in teil.iter_mut().zip(&zeile[d..d + innen]).zip(&zeile[..innen]).zip(&zeile[2 * d..]) {
+                *s += grat(m, l, r);
+            }
+        }
+        for (s, &w) in v[d..].iter_mut().zip(&teil) {
+            *s += w as i32;
         }
     }
     glaette(&v)
@@ -88,19 +98,24 @@ fn spaltenprofil(g: &Grau, d: usize, y0: usize, y1: usize) -> Vec<f32> {
 /// an derselben Stelle.
 fn zeilenprofil(g: &Grau, d: usize, x: f32, abstand: f32, spalten: usize) -> Vec<f32> {
     let mut v = vec![0.0f32; g.h];
-    for y in d..g.h - d {
-        for s in 0..spalten {
+    let felder: Vec<(usize, usize)> = (0..spalten)
+        .map(|s| {
             let von = (x + (s as f32 + 0.1) * abstand).max(0.0) as usize;
-            let bis = ((x + (s as f32 + 0.9) * abstand).max(0.0) as usize).min(g.b);
-            let mut summe = 0.0;
-            for i in y * g.b + von..y * g.b + bis {
-                if grat(g, i, d * g.b) > 0 {
-                    summe += 1.0;
-                } else if (g.px[i - d * g.b] - g.px[i + d * g.b]).abs() >= 12 {
-                    summe += 0.7;
-                }
+            (von, ((x + (s as f32 + 0.9) * abstand).max(0.0) as usize).min(g.b))
+        })
+        .filter(|(von, bis)| von < bis)
+        .collect();
+    for y in d..g.h - d {
+        for &(von, bis) in &felder {
+            let teil = |y: usize| &g.px[y * g.b + von..y * g.b + bis];
+            let (mut strich, mut sprung) = (0i16, 0i16);
+            for ((&m, &o), &u) in teil(y).iter().zip(teil(y - d)).zip(teil(y + d)) {
+                let da = grat(m, o, u) > 0;
+                strich += da as i16;
+                sprung += (!da & ((o - u).abs() >= 12)) as i16;
             }
-            v[y] += (summe / (bis.saturating_sub(von)).max(1) as f32 - 0.5).max(0.0) * 2.0;
+            let summe = strich as f32 + 0.7 * sprung as f32;
+            v[y] += (summe / (bis - von) as f32 - 0.5).max(0.0) * 2.0;
         }
     }
     (0..g.h).map(|i| (v[i.saturating_sub(1)] + v[i] + v[(i + 1).min(g.h - 1)]) / 3.0).collect()
@@ -116,35 +131,29 @@ fn glaette(v: &[i32]) -> Vec<f32> {
     summe.iter().map(|&s| (s - mitte).max(0) as f32).collect()
 }
 
-fn wert(profil: &[f32], pos: f32) -> f32 {
-    profil.get(pos.round().max(0.0) as usize).copied().unwrap_or(0.0)
-}
-
-/// Güte eines Kamms aus `n` Strichen: alle Striche müssen da sein, nicht nur einzelne.
-fn kamm(profil: &[f32], start: f32, abstand: f32, n: usize) -> f32 {
-    let mut summe = 0.0;
-    let mut kleinster = f32::MAX;
-    for k in 0..n {
-        let w = wert(profil, start + k as f32 * abstand).sqrt();
-        summe += w;
-        kleinster = kleinster.min(w);
-    }
-    summe / n as f32 + 2.0 * kleinster
-}
-
-/// Bester Kamm mit Abstand zwischen `von` und `bis`: (Güte, Start, Abstand).
-fn bester_kamm(profil: &[f32], von: f32, bis: f32, n: usize) -> (f32, f32, f32) {
+/// Sucht den besten Kamm aus vier Strichen mit einem Abstand zwischen `von` und `bis`. Alle Striche
+/// müssen da sein, nicht nur einzelne. Liefert (Güte, Start, Abstand).
+fn bester_kamm(profil: &[f32], von: f32, bis: f32) -> (f32, f32, f32) {
+    let wurzel: Vec<f32> = profil.iter().map(|w| w.sqrt()).collect();
+    let mut guete = vec![0.0f32; profil.len()];
     let mut best = (0.0, 0.0, von);
     let mut a = von;
     while a <= bis {
-        let ende = profil.len() as f32 - (n - 1) as f32 * a - 1.0;
-        let mut s = 0.0;
-        while s < ende {
-            let k = kamm(profil, s, a, n);
-            if k > best.0 {
-                best = (k, s, a);
+        let k = [1.0, 2.0, 3.0].map(|k: f32| (k * a).round() as usize);
+        let n = profil.len().saturating_sub(k[2] + 1);
+        if n == 0 {
+            break;
+        }
+        let (w0, w1, w2, w3) = (&wurzel[..n], &wurzel[k[0]..][..n], &wurzel[k[1]..][..n], &wurzel[k[2]..][..n]);
+        let klein = |a: f32, b: f32| if a < b { a } else { b };
+        for i in 0..n {
+            let (a, b, c, d) = (w0[i], w1[i], w2[i], w3[i]);
+            guete[i] = (a + b + c + d) / 4.0 + 2.0 * klein(klein(a, b), klein(c, d));
+        }
+        for (s, &g) in guete[..n].iter().enumerate() {
+            if g > best.0 {
+                best = (g, s as f32, a);
             }
-            s += 1.0;
         }
         a += 0.1;
     }
@@ -218,7 +227,7 @@ fn verlaengere(profil: &[f32], start: f32, abstand: f32, n: usize, anteil: f32) 
 pub fn finde(g: &Grau, spiel: (f32, f32), bekannt: Option<f32>) -> Vec<Raster> {
     if let Some(a) = bekannt {
         let gefunden = finde_mit(g, (a - 0.3, a + 0.3), 12.0);
-        if gefunden.iter().any(|r| deutlichkeit(g, r) > 0.5) {
+        if !gefunden.is_empty() {
             return gefunden;
         }
     }
@@ -237,18 +246,19 @@ fn finde_mit(g: &Grau, mut grenzen: (f32, f32), schwelle: f32) -> Vec<Raster> {
     let mut spalten = alle.clone();
     let mut kandidaten: Vec<(f32, Raster)> = Vec::new();
     for _ in 0..8 {
-        let (guete, x, abstand) = bester_kamm(&spalten, grenzen.0, grenzen.1, 4);
+        let (guete, x, abstand) = bester_kamm(&spalten, grenzen.0, grenzen.1);
         if guete < schwelle {
             break;
         }
         let (x, abstand, anzahl) = verlaengere(&spalten, x, abstand, 4, 0.35);
         for r in mit_zeilen(g, d, &alle, x, abstand, anzahl) {
             let deutlich = deutlichkeit(g, &r);
-            if deutlich > 0.5 {
+            // Ein kleines Raster ist schneller nur Zufall, das darf die Suche nicht festlegen.
+            if deutlich > if r.zeilen < 4 { 0.9 } else { 0.6 } {
                 // Weitere Fenster im selben Bild haben denselben Abstand.
                 grenzen = (r.abstand - 0.3, r.abstand + 0.3);
             }
-            if deutlich > 0.75 {
+            if deutlich > if r.zeilen < 4 { 0.9 } else { 0.75 } {
                 // Hier ist alles klar, in diesem Bereich muss nicht weiter gesucht werden.
                 let rechts = r.x + r.spalten as f32 * r.abstand;
                 spalten[(r.x - 3.0).max(0.0) as usize..((rechts + 4.0) as usize).min(g.b)].fill(0.0);
@@ -261,19 +271,30 @@ fn finde_mit(g: &Grau, mut grenzen: (f32, f32), schwelle: f32) -> Vec<Raster> {
             spalten[(m - 3.0).max(0.0) as usize..((m + 4.0).max(0.0) as usize).min(g.b)].fill(0.0);
         }
     }
-    // Raster liegen nie übereinander. Überschneiden sich zwei, gilt das deutlichere.
-    kandidaten.sort_by(|a, b| b.0.total_cmp(&a.0));
+    // Raster liegen nie übereinander. Überschneiden sich zwei, gilt das deutlichere. Je mehr Reihen
+    // passen, desto weniger ist es Zufall.
+    let rang = |(deutlich, r): &(f32, Raster)| (deutlich - 0.35) * (r.zeilen as f32).sqrt();
+    kandidaten.sort_by(|a, b| rang(b).total_cmp(&rang(a)));
     let mut aus: Vec<Raster> = Vec::new();
     for (deutlich, r) in kandidaten {
-        if deutlich >= DEUTLICH && aus.iter().all(|o| !schneidet(o, &r)) {
+        // Alle Fenster im Spiel haben denselben Feldabstand.
+        let passt = aus.iter().all(|o| !schneidet(o, &r) && (o.abstand - r.abstand).abs() < 0.01 * r.abstand);
+        if deutlich >= noetig(&r) && passt {
             aus.push(r);
         }
     }
     aus
 }
 
-/// So deutlich müssen die Striche eines Rasters mindestens sein.
-const DEUTLICH: f32 = 0.35;
+/// So deutlich müssen die Striche eines Rasters mindestens sein. In einem großen Inventar können viele
+/// Items Striche verdecken, bei wenigen Reihen ist es sonst schnell nur ein Zaun in der Spielwelt.
+fn noetig(r: &Raster) -> f32 {
+    match r.zeilen {
+        0..=2 => 0.9,
+        3 => 0.8,
+        _ => 0.45,
+    }
+}
 
 /// Wie deutlich sind die Striche zwischen den Feldern zu sehen, waagrecht und senkrecht?
 /// 1 = alle ganz, bei großen Items weniger. An echten Bildern kommt ein richtiges Raster auf 0,84 bis
@@ -337,8 +358,8 @@ fn verfeinere(r: &mut Raster, spalten: &[f32], zeilen: &[f32]) {
 /// Bestimmt zu den gefundenen Spalten die Zeilen. Untereinander können mehrere Raster liegen.
 fn mit_zeilen(g: &Grau, d: usize, spaltenprofil: &[f32], x: f32, abstand: f32, spalten: usize) -> Vec<Raster> {
     let mut profil = zeilenprofil(g, d, x, abstand, spalten);
-    let mut aus = Vec::new();
-    for _ in 0..3 {
+    let mut aus: Vec<Raster> = Vec::new();
+    for _ in 0..4 {
         // Welche Verschiebung trifft die meisten Striche?
         let striche = (g.h as f32 / abstand) as usize;
         let guete = |s: f32| (0..=striche).map(|k| zwischenwert(&profil, s + k as f32 * abstand)).sum::<f32>();
@@ -347,142 +368,224 @@ fn mit_zeilen(g: &Grau, d: usize, spaltenprofil: &[f32], x: f32, abstand: f32, s
         if bester < 2.0 {
             break;
         }
-        let paar = |k: usize| {
-            let y = versatz + k as f32 * abstand;
-            zwischenwert(&profil, y) + zwischenwert(&profil, y + abstand)
-        };
-        let k = (0..=striche).max_by(|a, b| paar(*a).total_cmp(&paar(*b))).unwrap_or(0);
-        let start = Raster { x, y: versatz + k as f32 * abstand, abstand, spalten, zeilen: 1 };
-        let r = wachse(g, spaltenprofil, &profil, start);
-        let (a, e) = match &r {
-            Some(r) => (r.y - 3.0, r.y + r.zeilen as f32 * r.abstand + 4.0),
-            None => (start.y - 3.0, start.y + abstand + 4.0),
-        };
-        profil[(a.max(0.0) as usize).min(g.h)..(e.max(0.0) as usize).min(g.h)].fill(0.0);
-        aus.extend(r);
+        let start = Raster { x, y: versatz, abstand, spalten, zeilen: striche + 1 };
+        match block(g, spaltenprofil, &profil, start) {
+            Some(r) => {
+                let (a, e) = (r.y - 3.0, r.y + r.zeilen as f32 * r.abstand + 4.0);
+                profil[(a.max(0.0) as usize).min(g.h)..(e.max(0.0) as usize).min(g.h)].fill(0.0);
+                if aus.iter().all(|o| !schneidet(o, &r)) {
+                    aus.push(r);
+                }
+            }
+            // Auf diesen Linien liegt kein Raster. Nur sie abhaken, dann kommt die nächste Lage dran.
+            None => {
+                for k in 0..=striche {
+                    let m = versatz + k as f32 * abstand;
+                    profil[((m - 2.0).max(0.0) as usize).min(g.h)..((m + 3.0) as usize).min(g.h)].fill(0.0);
+                }
+            }
+        }
     }
     aus
 }
 
-/// Nimmt nach oben und unten alle Zeilen dazu, die zum Raster gehören. Am Rand hat das Raster
-/// keinen Strich, deshalb kommt links und rechts je eine Spalte dazu.
-fn wachse(g: &Grau, spaltenprofil: &[f32], zeilenprofil: &[f32], start: Raster) -> Option<Raster> {
-    let (mut r, spalten) = (start, start.spalten);
-    // Große Items unterbrechen die waagrechten Striche. Ob eine Zeile zum Raster gehört,
-    // zeigen die senkrechten Striche zwischen ihren Feldern.
-    let gehoert_dazu = |r: &Raster, z: i32| {
-        let oben = r.y + z as f32 * r.abstand;
-        oben > -0.5 * r.abstand
-            && oben + 0.5 * r.abstand < g.h as f32
-            && {
-                let da: Vec<f32> = (0..=spalten as i32).map(|s| kante(g, r, s, z)).collect();
-                // Ein ganzer Strich oder mehrere, die von Items halb verdeckt sind
-                da.iter().any(|&k| k > 0.6) || da.iter().sum::<f32>() > 1.1
+/// Alle Feldränder eines Rasters auf einmal gemessen.
+struct Raender {
+    spalten: usize,
+    zeilen: usize,
+    /// Strich links von Zelle (s, z), auch rechts von der letzten Spalte
+    laengs: Vec<f32>,
+    /// Strich über Zelle (s, z), auch unter der letzten Zeile
+    quer: Vec<f32>,
+}
+
+impl Raender {
+    fn neu(g: &Grau, r: &Raster) -> Raender {
+        let (b, h) = (r.spalten as i32, r.zeilen as i32);
+        Raender {
+            spalten: r.spalten,
+            zeilen: r.zeilen,
+            laengs: (0..h).flat_map(|z| (0..=b).map(move |s| (s, z))).map(|(s, z)| kante(g, r, s, z)).collect(),
+            quer: (0..=h).flat_map(|z| (0..b).map(move |s| (s, z))).map(|(s, z)| kante_oben(g, r, s, z)).collect(),
+        }
+    }
+
+    fn laengs(&self, s: usize, z: usize) -> f32 {
+        self.laengs[z * (self.spalten + 1) + s]
+    }
+
+    fn quer(&self, s: usize, z: usize) -> f32 {
+        self.quer[z * self.spalten + s]
+    }
+
+    /// Mittel der inneren senkrechten Striche in Zeile `z`, wenn das Inventar bei Spalte `c` anfängt
+    fn innen(&self, c: usize, z: usize) -> f32 {
+        (c + 1..c + SPALTEN).map(|s| self.laengs(s, z)).sum::<f32>() / (SPALTEN - 1) as f32
+    }
+
+    /// Mittel der waagrechten Striche über Zeile `z`
+    fn oben(&self, c: usize, z: usize) -> f32 {
+        (c..c + SPALTEN).map(|s| self.quer(s, z)).sum::<f32>() / SPALTEN as f32
+    }
+
+    /// Der zusammenhängende Block aus sechs Spalten, der am ehesten nach Feldern aussieht:
+    /// (erste Spalte, erste Zeile, Zeile dahinter).
+    ///
+    /// An echten Bildern kommt eine Reihe eines Inventars auf 1,4 bis 2,0 (senkrechte plus waagrechte
+    /// Striche), auch wenn große Items welche verdecken. Knöpfe und Spielwelt liegen meistens unter 1,4.
+    fn bester_block(&self) -> Option<(usize, usize, usize)> {
+        let mut best = (0.0f32, 0, 0, 0);
+        for c in 0..=self.spalten.checked_sub(SPALTEN)? {
+            let (mut summe, mut start) = (0.0f32, 0);
+            for z in 0..self.zeilen {
+                // Der äußere Rand ist blasser und zählt nur wenig. Er entscheidet, wenn daneben
+                // Spielwelt mit waagrechten Linien liegt.
+                let rand = 0.1 * (self.laengs(c, z) + self.laengs(c + SPALTEN, z));
+                summe += self.innen(c, z) + self.oben(c, z).max(self.oben(c, z + 1)) + rand - 1.55;
+                if summe <= 0.0 {
+                    (summe, start) = (0.0, z + 1);
+                } else if summe > best.0 {
+                    best = (summe, c, start, z + 1);
+                }
             }
+        }
+        let (summe, c, mut von, mut bis) = best;
+        if summe < 0.4 {
+            return None;
+        }
+        // In der Randreihe können große Items fast alle senkrechten Striche verdecken. Oben und unten
+        // hat sie trotzdem einen Strich, und wo keins liegt, ist auch der senkrechte ganz da.
+        let beide = |z: usize| self.oben(c, z).min(self.oben(c, z + 1));
+        let randreihe = |z: usize| {
+            let (innen, beide) = (self.innen(c, z), beide(z));
+            innen > 0.4 && beide > 0.72 || beide > 0.85 && (innen > 0.33 || (c + 1..c + SPALTEN).any(|s| self.laengs(s, z) > 0.75))
+        };
+        // Große Items verdecken viele Striche. Was frei liegt, ist im Inventar aber ganz durchgehend, in
+        // der Spielwelt fast nie. Gibt es davon genug, gehören die Reihen auch noch dazu.
+        let ganz = |werte: &mut dyn Iterator<Item = f32>| werte.filter(|&w| w > 0.85).count() as f32;
+        let laengs = |z: usize| ganz(&mut (c + 1..c + SPALTEN).map(|s| self.laengs(s, z)));
+        let quer = |z: usize| ganz(&mut (c..c + SPALTEN).map(|s| self.quer(s, z)));
+        // Der Rand der ersten Reihe ist auch der untere Rand von dem, was darüber steht. Ohne Strich
+        // zwischen den Feldern ist das nur eine Überschrift.
+        while von + 1 < bis && laengs(von) == 0.0 && !randreihe(von) {
+            von += 1;
+        }
+        while von + 1 < bis && laengs(bis - 1) == 0.0 && !randreihe(bis - 1) {
+            bis -= 1;
+        }
+        // Eine lange Waffe verdeckt mehrere Reihen. Dahinter geht es weiter, wenn genug Striche da sind.
+        let klar = |z: usize| self.innen(c, z) > 0.5 && beide(z) > 0.9;
+        while let Some(k) = (1..=3usize).find(|&k| von >= k && (klar(von - k) || k == 1 && randreihe(von - 1))) {
+            von -= k;
+        }
+        while let Some(k) = (0..3usize).find(|&k| bis + k < self.zeilen && (klar(bis + k) || k == 0 && randreihe(bis))) {
+            bis += k + 1;
+        }
+        let weiter = |reihen: &mut dyn Iterator<Item = usize>| {
+            let (mut summe, mut best) = (0.0, (0.0, None));
+            for z in reihen {
+                summe += 1.5 * laengs(z) + 0.25 * (quer(z) + quer(z + 1)) - 3.3;
+                if summe > best.0 && laengs(z) > 0.0 {
+                    best = (summe, Some(z));
+                } else if summe < -4.0 {
+                    break;
+                }
+            }
+            best.1
+        };
+        von = weiter(&mut (0..von).rev()).unwrap_or(von);
+        bis = weiter(&mut (bis..self.zeilen)).map_or(bis, |z| z + 1);
+        Some((c, von, bis))
+    }
+}
+
+/// Wie viele Reihen über und unter dem Raster könnten noch dazugehören? Dort sind einzelne Striche
+/// ganz durchgehend, aber nicht genug, um sicher zu sein.
+pub fn moegliche_reihen(g: &Grau, r: &Raster) -> (usize, usize) {
+    let ganz = |werte: &mut dyn Iterator<Item = f32>| werte.filter(|&w| w > 0.85).count() as f32;
+    let quer = |z: i32| ganz(&mut (0..r.spalten as i32).map(|s| kante_oben(g, r, s, z)));
+    let moeglich = |z: i32| {
+        let (oben, unten) = (r.y + z as f32 * r.abstand, r.y + (z + 1) as f32 * r.abstand);
+        let laengs = ganz(&mut (1..r.spalten as i32).map(|s| kante(g, r, s, z)));
+        oben > -0.3 * r.abstand && unten < g.h as f32 + 0.3 * r.abstand && laengs > 0.0 && 1.5 * laengs + 0.25 * (quer(z) + quer(z + 1)) > 1.8
     };
-    // Beim zweiten Mal liegt das Raster genauer, dann sind auch blasse Zeilen zu sehen.
-    for _ in 0..2 {
-        // Eine lange Waffe füllt ganze Zeilen und verdeckt dort alle Striche, daher auch dahinter suchen.
-        while let Some(k) = (1..=3).find(|&k| gehoert_dazu(&r, -k)) {
-            r.y -= k as f32 * r.abstand;
-            r.zeilen += k as usize;
+    let weiteste = |zeile: &dyn Fn(i32) -> i32| (1..=2).rev().find(|&k| moeglich(zeile(k))).unwrap_or(0) as usize;
+    (weiteste(&|k| -k), weiteste(&|k| r.zeilen as i32 - 1 + k))
+}
+
+/// Sucht im Bereich `start` das Inventar und stellt Lage und Abstand genau ein.
+fn block(g: &Grau, spaltenprofil: &[f32], zeilenprofil: &[f32], start: Raster) -> Option<Raster> {
+    let mut r = start;
+    // Beim zweiten Mal liegt das Raster genauer, dann sind auch blasse Reihen zu sehen.
+    for luft in [r.zeilen, 2, 1] {
+        // Rundherum etwas zugeben, soweit Platz ist. Am Anfang sind vielleicht erst vier Spalten bekannt.
+        let breit = if luft == r.zeilen { 3 } else { 1 };
+        for _ in 0..breit {
+            if r.x - r.abstand > -0.3 * r.abstand {
+                r.x -= r.abstand;
+                r.spalten += 1;
+            }
+            if r.x + (r.spalten as f32 + 0.7) * r.abstand < g.b as f32 {
+                r.spalten += 1;
+            }
         }
-        while let Some(k) = (0..3).find(|&k| gehoert_dazu(&r, r.zeilen as i32 + k)) {
-            r.zeilen += k as usize + 1;
+        for _ in 0..luft {
+            if r.y - r.abstand > -0.5 * r.abstand {
+                r.y -= r.abstand;
+                r.zeilen += 1;
+            }
+            if r.y + (r.zeilen as f32 + 0.5) * r.abstand < g.h as f32 {
+                r.zeilen += 1;
+            }
         }
-        verfeinere(&mut r, spaltenprofil, zeilenprofil);
-    }
-    // Gegenprobe: Von den Feldrändern muss ein guter Teil wirklich als Strich zu sehen sein.
-    let mut da = 0;
-    for z in 0..r.zeilen as i32 {
-        da += (0..=spalten as i32).filter(|&s| kante(g, &r, s, z) > 0.6).count();
-    }
-    if r.zeilen < 2 || da * 100 < r.zeilen * (spalten + 1) * 30 {
-        return None;
-    }
-    // Wo die Tasche anfängt und aufhört, zeigen die Striche allein nicht: Am Rand fehlen sie, und
-    // große Items verdecken welche. Deshalb auf beiden Seiten zugeben und die sechs besten nehmen.
-    for _ in 0..3 {
-        if r.x - r.abstand > -0.3 * r.abstand {
-            r.x -= r.abstand;
-            r.spalten += 1;
+        while r.zeilen > 1 && r.y + (r.zeilen as f32 - 0.5) * r.abstand >= g.h as f32 {
+            r.zeilen -= 1;
         }
-        if r.x + (r.spalten as f32 + 0.7) * r.abstand < g.b as f32 {
-            r.spalten += 1;
+        let (c, von, bis) = Raender::neu(g, &r).bester_block()?;
+        r = Raster { x: r.x + c as f32 * r.abstand, y: r.y + von as f32 * r.abstand, spalten: SPALTEN, zeilen: bis - von, ..r };
+        if r.zeilen < 2 {
+            return None;
         }
-    }
-    stutze(g, &mut r);
-    let vorher = r.zeilen;
-    stutze_zeilen(g, &mut r);
-    if r.zeilen < 2 {
-        return None;
-    }
-    if r.zeilen < vorher {
-        // Zeilen außerhalb haben die Lage womöglich verfälscht.
         verfeinere(&mut r, spaltenprofil, zeilenprofil);
     }
     Some(r)
 }
 
-/// Nimmt oben und unten Zeilen weg, in denen nur die Spielwelt zu sehen ist.
-fn stutze_zeilen(g: &Grau, r: &mut Raster) {
-    let mittel = |w: &mut dyn Iterator<Item = f32>, n: usize| w.sum::<f32>() / n.max(1) as f32;
-    // Wie deutlich ist eine Zeile, und wie deutlich der waagrechte Strich an ihrem äußeren Rand?
-    let gehoert = |r: &Raster, z: i32, rand: i32| {
-        let innen = mittel(&mut (1..r.spalten as i32).map(|s| kante(g, r, s, z)), r.spalten - 1);
-        let aussen = mittel(&mut (0..r.spalten as i32).map(|s| kante_oben(g, r, s, rand)), r.spalten);
-        // Im Zweifel behalten: Eine Zeile zu viel kostet nur etwas Zeit, bei einer zu wenig fehlen Items.
-        innen > 0.35 || innen + aussen > 0.45
-    };
-    while r.zeilen > 1 && !gehoert(r, 0, 0) {
-        r.y += r.abstand;
-        r.zeilen -= 1;
-    }
-    while r.zeilen > 1 && !gehoert(r, r.zeilen as i32 - 1, r.zeilen as i32) {
-        r.zeilen -= 1;
-    }
-}
-
-/// Nimmt Spalten wieder weg, die nicht zum Raster gehören. Neben der Tasche liegt nur durch einen
-/// schmalen Spalt getrennt der Tresor oder der Hehler, dessen Striche sonst mitgezählt werden.
-fn stutze(g: &Grau, r: &mut Raster) {
-    if r.spalten <= SPALTEN {
-        return;
-    }
-    let mittel = |werte: &mut dyn Iterator<Item = f32>| {
-        let w: Vec<f32> = werte.collect();
-        w.iter().sum::<f32>() / w.len().max(1) as f32
-    };
-    // Wie gut sind in jeder Spalte die waagrechten Striche zu sehen, und wie gut die senkrechten?
-    // Im Spalt zwischen zwei Inventaren und außerhalb gibt es keine waagrechten.
-    let quer: Vec<f32> = (0..r.spalten as i32).map(|s| mittel(&mut (1..r.zeilen as i32).map(|z| kante_oben(g, r, s, z)))).collect();
-    let laengs: Vec<f32> = (0..=r.spalten as i32).map(|s| mittel(&mut (0..r.zeilen as i32).map(|z| kante(g, r, s, z)))).collect();
-    let wert = |k: usize| quer[k..k + SPALTEN].iter().sum::<f32>() + laengs[k + 1..k + SPALTEN].iter().sum::<f32>();
-    let mut von = (0..=r.spalten - SPALTEN).max_by(|a, b| wert(*a).total_cmp(&wert(*b))).unwrap_or(0);
-    let mut bis = von + SPALTEN;
-    // Mehr Spalten nur, wenn sie genauso deutlich sind wie die anderen
-    let genug_quer = 0.75 * quer[von..bis].iter().sum::<f32>() / SPALTEN as f32;
-    let genug_laengs = 0.75 * laengs[von + 1..bis].iter().sum::<f32>() / (SPALTEN - 1) as f32;
-    while von > 0 && quer[von - 1] > genug_quer && laengs[von] > genug_laengs {
-        von -= 1;
-    }
-    while bis < r.spalten && quer[bis] > genug_quer && laengs[bis] > genug_laengs {
-        bis += 1;
-    }
-    r.x += von as f32 * r.abstand;
-    r.spalten = bis - von;
-}
-
 /// Anteil der Zellenhöhe, auf der links von Zelle (s, z) ein Strich oder Farbsprung zu sehen ist.
 fn kante(g: &Grau, r: &Raster, s: i32, z: i32) -> f32 {
     let (x, y) = ((r.x + s as f32 * r.abstand).round() as i32, (r.y + z as f32 * r.abstand).round() as i32);
+    if let Some(a) = anteil_innen(g, r.abstand, (x, y), 1, g.b) {
+        return a;
+    }
     anteil(r.abstand, |quer, laengs| g.an(x + quer, y + laengs))
 }
 
 /// Wie `kante`, aber für den Strich über Zelle (s, z).
 fn kante_oben(g: &Grau, r: &Raster, s: i32, z: i32) -> f32 {
     let (x, y) = ((r.x + s as f32 * r.abstand).round() as i32, (r.y + z as f32 * r.abstand).round() as i32);
+    if let Some(a) = anteil_innen(g, r.abstand, (x, y), g.b, 1) {
+        return a;
+    }
     anteil(r.abstand, |quer, laengs| g.an(x + laengs, y + quer))
+}
+
+/// Dasselbe wie `anteil`, aber schnell. `quer` und `laengs` sind die Schritte im Speicher.
+/// None, wenn der Strich über den Bildrand reicht.
+fn anteil_innen(g: &Grau, abstand: f32, (x, y): (i32, i32), quer: usize, laengs: usize) -> Option<f32> {
+    let d = (abstand / 18.0).round().max(3.0) as i32;
+    let (von, bis) = ((0.1 * abstand) as i32, (0.9 * abstand) as i32);
+    if x < d || y < d || x + d.max(bis) >= g.b as i32 || y + d.max(bis) >= g.h as i32 || von >= bis {
+        return None;
+    }
+    let (d, n) = (d as usize * quer, (bis - von) as usize);
+    let mitte = y as usize * g.b + x as usize + von as usize * laengs;
+    let ab = |i: usize| g.px[i..].iter().step_by(laengs).take(n);
+    let mut da = 0;
+    for ((((&l, &r), &a), &b), &c) in ab(mitte - d).zip(ab(mitte + d)).zip(ab(mitte - quer)).zip(ab(mitte)).zip(ab(mitte + quer)) {
+        let (hoch, tief) = (a.max(b).max(c), a.min(b).min(c));
+        da += ((hoch - l.max(r) >= 4) | (l.min(r) - tief >= 4) | ((l - r).abs() >= 12)) as usize;
+    }
+    Some(da as f32 / n as f32)
 }
 
 /// Anteil der Zellenseite, auf der ein Strich zu sehen ist. `an` liest einen Bildpunkt quer zum

@@ -1,6 +1,6 @@
 [package]
 name = "rob-run-overlay"
-version = "1.1.0"
+version = "1.2.0"
 license = "MIT"
 edition = "2021"
 description = "Overlay for ROB RUN that highlights every Collection Table item in your inventory"
@@ -38,5 +38,4 @@ features = [
 opt-level = 3
 lto = true
 codegen-units = 1
-panic = "abort"
 strip = true

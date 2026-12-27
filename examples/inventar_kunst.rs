@@ -153,6 +153,8 @@ struct Besonderes {
     lupe: Option<usize>,
     /// Maus steht darauf
     maus: bool,
+    /// Liegt schon im Collection Table: greller Haken in der Mitte
+    haken: bool,
 }
 
 fn male_icon(b: &mut Bild, icon: &Icon, x: f32, y: f32, a: f32, art: Besonderes, welt: &Welt, z: &mut Zufall) {
@@ -221,6 +223,17 @@ fn male_icon(b: &mut Bild, icon: &Icon, x: f32, y: f32, a: f32, art: Besonderes,
                 if ring || dx > 0.6 * r && dx < 1.9 * r && (dx - dy).abs() < 0.035 * a {
                     setze(b, px, py, if ecke == 1 { [190.0, 255.0, 60.0] } else { [240.0; 3] }, 1.0);
                 }
+            }
+        }
+    }
+    if art.haken {
+        // Form und Farbe an einem echten Bild gemessen
+        let (cx, cy) = (x + fb / 2.0, y + fh / 2.0 + 0.04 * a);
+        for px in (cx - 0.17 * a) as i32..(cx + 0.17 * a) as i32 {
+            let dx = px as f32 + 0.5 - cx;
+            let oben = cy + 0.03 * a - dx.abs() * if dx < 0.0 { 0.75 } else { 1.0 };
+            for py in oben as i32..(oben + 0.11 * a) as i32 {
+                setze(b, px, py, [200.0, 245.0, 48.0], 1.0);
             }
         }
     }
@@ -301,7 +314,8 @@ fn main() -> windows::core::Result<()> {
                         }
                         let fuer_tisch = icon.item.is_some_and(daten::fuer_tisch);
                         let lupe = (fuer_tisch && z.zahl(0.0, 1.0) < 0.6).then(|| (z.zahl(0.0, 11.99) as usize).min(4));
-                        gelegt.push((icon, s as f32 - links, r, Besonderes { lupe, maus: z.zahl(0.0, 1.0) < 0.12 }));
+                        let haken = fuer_tisch && lupe.is_none() && z.zahl(0.0, 1.0) < 0.4;
+                        gelegt.push((icon, s as f32 - links, r, Besonderes { lupe, maus: z.zahl(0.0, 1.0) < 0.12, haken }));
                     }
                 }
             }
@@ -404,7 +418,7 @@ fn main() -> windows::core::Result<()> {
                         cx > o.x && cx < o.x + o.b && cy > o.y && cy < o.y + o.h
                     });
                     let als = f.map_or("nichts".into(), |(f, _)| format!("{} {:.2}/{:.2}", f.item.map_or("anderes", |i| daten::ITEMS[i]), f.fehler, f.zweiter.min(9.0)));
-                    fehlt.push(format!("{} ({als}, hell {hell}, Lupe {:?}, Maus {})", icon.name, art.lupe, art.maus));
+                    fehlt.push(format!("{} ({als}, hell {hell}, Lupe {:?}, Maus {}, Haken {})", icon.name, art.lupe, art.maus, art.haken));
                 }
             }
             anzahl

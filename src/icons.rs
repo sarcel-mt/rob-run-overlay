@@ -29,38 +29,107 @@ const GROB_PASST: f32 = 0.88;
 const VORAUSWAHL: usize = 36;
 /// Mögliche Größen in Zellen. Größer sind nur Waffen, die nie markiert werden.
 const FORMEN: [(usize, usize); 4] = [(1, 1), (2, 1), (1, 2), (2, 2)];
-/// Gesucht wird nur kurz, wenn sich etwas geändert hat, dafür auf mehreren Kernen.
-const THREADS: usize = 3;
+/// So viele Werte rechnet der Prozessor auf einmal.
+const BREIT: usize = 8;
+/// Rand ohne Gewicht links und rechts um jeden Ausschnitt. So dürfen Vorlagen überstehen, ohne dass
+/// jeder Punkt einzeln geprüft werden muss.
+const RAND: usize = 24;
+/// So breit ist ein Ausschnitt samt Rand höchstens (zwei Felder).
+const ZEILE_MAX: usize = 128;
 
-#[derive(Default)]
+/// Gesucht wird nur kurz, wenn sich etwas geändert hat, dafür auf der Hälfte der Kerne.
+fn threads() -> usize {
+    static ANZAHL: OnceLock<usize> = OnceLock::new();
+    *ANZAHL.get_or_init(|| std::thread::available_parallelism().map_or(2, |n| n.get() / 2).clamp(2, 6))
+}
+
+/// Kann der Prozessor AVX2? Fast jeder seit 2013. Ohne geht es genauso, nur langsamer.
+#[inline(always)]
+fn avx2() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    return is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    false
+}
+
+/// Übersetzt eine Rechnung zweimal, für AVX2 und für alle anderen, und nimmt die passende.
+macro_rules! schnell {
+    ($(#[$doku:meta])* fn $name:ident / $mit_avx2:ident / $kern:ident(&$ich:ident, $($arg:ident: $typ:ty),*) -> $aus:ty $rumpf:block) => {
+        $(#[$doku])*
+        fn $name(&$ich, $($arg: $typ),*) -> $aus {
+            if avx2() {
+                // Sicher, weil gerade geprüft wurde, dass der Prozessor es kann.
+                return unsafe { $ich.$mit_avx2($($arg),*) };
+            }
+            $ich.$kern($($arg),*)
+        }
+        #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
+        unsafe fn $mit_avx2(&$ich, $($arg: $typ),*) -> $aus {
+            $ich.$kern($($arg),*)
+        }
+        #[inline(always)]
+        fn $kern(&$ich, $($arg: $typ),*) -> $aus $rumpf
+    };
+}
+
+/// Acht Punkte einer Vorlage nebeneinander.
+#[derive(Clone, Copy)]
+struct Block {
+    /// R, G, B, schon mit der Deckkraft malgenommen
+    farbe: [[f32; BREIT]; 3],
+    /// Durchlässigkeit 0..1
+    durch: [f32; BREIT],
+}
+
 struct Muster {
     b: usize,
     h: usize,
-    /// R, G, B (vormultipliziert) und Durchlässigkeit 0..1
-    px: Vec<[f32; 4]>,
+    /// Blöcke je Zeile. Was rechts übersteht, ist durchsichtig.
+    bloecke: usize,
+    px: Vec<Block>,
 }
 
 impl Muster {
-    /// Halb so fein. Die Seiten werden ungerade, die Mitte bleibt genau in der Mitte.
-    fn halbiert(&self) -> Muster {
-        let (b, h) = (self.b / 2 + 1, self.h / 2 + 1);
-        let mut px = Vec::with_capacity(b * h);
-        for y in 0..h {
-            for x in 0..b {
-                let mut s = [0.0, 0.0, 0.0, 0.0f32];
-                for (qx, qy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-                    // Am Rand liegt der erste Pixel halb außerhalb, dort ist alles durchsichtig.
-                    let (qx, qy) = ((2 * x + qx).wrapping_sub(1), (2 * y + qy).wrapping_sub(1));
-                    let p = if qx < self.b && qy < self.h { self.px[qy * self.b + qx] } else { [0.0, 0.0, 0.0, 1.0] };
-                    for k in 0..4 {
-                        s[k] += p[k] / 4.0;
-                    }
-                }
-                px.push(s);
+    /// `px`: R, G, B (vormultipliziert) und Durchlässigkeit 0..1
+    fn neu(b: usize, h: usize, px: &[[f32; 4]]) -> Muster {
+        let bloecke = b.div_ceil(BREIT);
+        let mut aus = vec![Block { farbe: [[0.0; BREIT]; 3], durch: [1.0; BREIT] }; bloecke * h];
+        for (i, p) in px.iter().enumerate() {
+            let (x, y) = (i % b, i / b);
+            let block = &mut aus[y * bloecke + x / BREIT];
+            for k in 0..3 {
+                block.farbe[k][x % BREIT] = p[k];
             }
+            block.durch[x % BREIT] = p[3];
         }
-        Muster { b, h, px }
+        Muster { b, h, bloecke, px: aus }
     }
+
+    #[inline(always)]
+    fn zeile(&self, y: usize) -> &[Block] {
+        &self.px[y * self.bloecke..(y + 1) * self.bloecke]
+    }
+}
+
+/// Halb so fein. Die Seiten werden ungerade, die Mitte bleibt genau in der Mitte.
+fn halbiert(qb: usize, qh: usize, quelle: &[[f32; 4]]) -> Muster {
+    let (b, h) = (qb / 2 + 1, qh / 2 + 1);
+    let mut px = Vec::with_capacity(b * h);
+    for y in 0..h {
+        for x in 0..b {
+            let mut s = [0.0, 0.0, 0.0, 0.0f32];
+            for (qx, qy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                // Am Rand liegt der erste Pixel halb außerhalb, dort ist alles durchsichtig.
+                let (qx, qy) = ((2 * x + qx).wrapping_sub(1), (2 * y + qy).wrapping_sub(1));
+                let p = if qx < qb && qy < qh { quelle[qy * qb + qx] } else { [0.0, 0.0, 0.0, 1.0] };
+                for k in 0..4 {
+                    s[k] += p[k] / 4.0;
+                }
+            }
+            px.push(s);
+        }
+    }
+    Muster::neu(b, h, &px)
 }
 
 struct Vorlage {
@@ -87,7 +156,7 @@ fn vorlagen() -> &'static [Vorlage] {
             let item = u16::from_le_bytes([d[i], d[i + 1]]);
             let (seltenheit, form, b, h) = (d[i + 2], d[i + 3], d[i + 4] as usize, d[i + 5] as usize);
             i += 6;
-            let px = d[i..i + 3 * b * h]
+            let px: Vec<[f32; 4]> = d[i..i + 3 * b * h]
                 .chunks_exact(3)
                 .map(|p| {
                     let f = u16::from_le_bytes([p[0], p[1]]);
@@ -96,7 +165,6 @@ fn vorlagen() -> &'static [Vorlage] {
                 })
                 .collect();
             i += 3 * b * h;
-            let fein = Muster { b, h, px };
             let item = (item != u16::MAX).then_some(item as usize);
             aus.push(Vorlage {
                 item,
@@ -104,8 +172,8 @@ fn vorlagen() -> &'static [Vorlage] {
                 seltenheit,
                 breit: (form >> 4) as usize,
                 hoch: (form & 15) as usize,
-                grob: fein.halbiert(),
-                fein,
+                grob: halbiert(b, h, &px),
+                fein: Muster::neu(b, h, &px),
             });
         }
         aus
@@ -183,16 +251,62 @@ fn seltenheit(farbe: [f32; 3]) -> Option<u8> {
 struct Ausschnitt {
     b: usize,
     h: usize,
-    px: Vec<[f32; 3]>,
+    /// Werte je Zeile im Speicher, samt `RAND` auf beiden Seiten
+    zeile: usize,
+    /// R, G und B getrennt
+    px: [Vec<f32>; 3],
     /// Hintergrundfarbe je Zeile
     grund: Vec<[f32; 3]>,
-    /// 0 für Pixel mit Preis, Stückzahl oder Zeichen
+    /// 0 für Pixel mit Preis, Stückzahl oder Zeichen und im Rand
     gewicht: Vec<f32>,
     /// Abweichung vom leeren Hintergrund je Pixel und als Summe
     leer: Vec<f32>,
     summe: f32,
+    /// Summe von `leer` ab dieser Zeile
+    leer_ab: Vec<f32>,
+    /// Summe von `leer` in den vier Ecken und im Rest
+    leer_bereich: [f32; 5],
     /// Seitenlänge der Ecken, in denen das Spiel eigene Zeichen (zum Beispiel die Lupe) anbringt
     ecke: usize,
+}
+
+/// Wie viel jeder Bildpunkt zu jedem Punkt des Ausschnitts beiträgt, in einer Richtung:
+/// (erster Bildpunkt, Anteile). Zusammen ergeben die Anteile 1.
+struct Anteile {
+    laenge: usize,
+    ab: Vec<usize>,
+    anteil: Vec<f32>,
+}
+
+impl Anteile {
+    fn neu(start: f32, schritt: f32, anzahl: usize, bild: usize) -> Anteile {
+        let laenge = (schritt.ceil() as usize + 1).min(bild);
+        let mut ab = Vec::with_capacity(anzahl);
+        let mut anteil = vec![0.0f32; anzahl * laenge];
+        for (i, teile) in anteil.chunks_exact_mut(laenge).enumerate() {
+            let (von, bis) = (start + i as f32 * schritt, start + (i + 1) as f32 * schritt);
+            let erster = (von.max(0.0) as usize).min(bild - laenge);
+            let mut summe = 0.0;
+            for (k, t) in teile.iter_mut().enumerate() {
+                let p = (erster + k) as f32;
+                *t = (bis.min(p + 1.0) - von.max(p)).max(0.0);
+                summe += *t;
+            }
+            if summe > 0.001 {
+                teile.iter_mut().for_each(|t| *t /= summe);
+            } else {
+                // Außerhalb des Bilds zählt der nächste Punkt am Rand.
+                teile[if von < 0.0 { 0 } else { laenge - 1 }] = 1.0;
+            }
+            ab.push(erster);
+        }
+        Anteile { laenge, ab, anteil }
+    }
+
+    #[inline(always)]
+    fn von(&self, i: usize) -> (usize, &[f32]) {
+        (self.ab[i], &self.anteil[i * self.laenge..(i + 1) * self.laenge])
+    }
 }
 
 fn mittel(bild: &Bild, x0: f32, y0: f32, x1: f32, y1: f32) -> [f32; 3] {
@@ -214,10 +328,53 @@ fn mittel(bild: &Bild, x0: f32, y0: f32, x1: f32, y1: f32) -> [f32; 3] {
     s.map(|w| w / flaeche)
 }
 
+/// Wie stark weicht eine Farbe ab? Große Abweichungen zählen begrenzt, ganz kleine gar nicht.
 #[inline(always)]
-fn abweichung(a: &[f32; 3], b: &[f32; 3]) -> f32 {
-    let d = [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
-    ((d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).min(DECKEL) - RAUSCHEN).max(0.0)
+fn abweichung(d: [f32; 3]) -> f32 {
+    let q = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+    let q = if q < DECKEL { q } else { DECKEL };
+    if q > RAUSCHEN {
+        q - RAUSCHEN
+    } else {
+        0.0
+    }
+}
+
+#[inline(always)]
+fn acht(werte: &[f32], ab: usize) -> &[f32; BREIT] {
+    werte[ab..ab + BREIT].try_into().expect("acht Werte")
+}
+
+#[inline(always)]
+fn zusammen(s: &[f32; BREIT]) -> f32 {
+    (s[0] + s[4]) + (s[1] + s[5]) + ((s[2] + s[6]) + (s[3] + s[7]))
+}
+
+/// Zählt Werte getrennt nach den vier Ecken und dem Rest zusammen.
+struct Bereiche([[f32; ZEILE_MAX]; 3]);
+
+impl Default for Bereiche {
+    fn default() -> Self {
+        Bereiche([[0.0; ZEILE_MAX]; 3])
+    }
+}
+
+impl Bereiche {
+    #[inline(always)]
+    fn dazu(&mut self, y: usize, h: usize, ecke: usize, werte: &[f32]) {
+        let ziel = &mut self.0[if y < ecke { 0 } else if y >= h - ecke { 1 } else { 2 }];
+        for (z, w) in ziel.iter_mut().zip(werte) {
+            *z += w;
+        }
+    }
+
+    /// Links oben, rechts oben, links unten, rechts unten, Rest
+    #[inline(always)]
+    fn summen(&self, b: usize, ecke: usize) -> [f32; 5] {
+        let summe = |zeile: usize, von: usize, bis: usize| self.0[zeile][RAND + von..RAND + bis].iter().sum::<f32>();
+        let rest = summe(0, ecke, b - ecke) + summe(1, ecke, b - ecke) + summe(2, 0, b);
+        [summe(0, 0, ecke), summe(0, b - ecke, b), summe(1, 0, ecke), summe(1, b - ecke, b), rest]
+    }
 }
 
 impl Ausschnitt {
@@ -228,156 +385,287 @@ impl Ausschnitt {
         // Rand mit Strich und runden Ecken weglassen
         let rest = usize::from(ungerade);
         let seite = |laenge: f32| 2 * (((laenge - 0.09 * zelle) / schritt - rest as f32) / 2.0 + 0.45).max(2.0) as usize + rest;
-        let (b, h) = (seite(ort.b), seite(ort.h));
+        let (b, h) = (seite(ort.b).min(ZEILE_MAX - 2 * RAND), seite(ort.h));
         let (x0, y0) = (ort.x + (ort.b - b as f32 * schritt) / 2.0, ort.y + (ort.h - h as f32 * schritt) / 2.0);
-        let mut px = Vec::with_capacity(b * h);
-        for y in 0..h {
-            for x in 0..b {
-                let (px0, py0) = (x0 + x as f32 * schritt, y0 + y as f32 * schritt);
-                px.push(mittel(bild, px0, py0, px0 + schritt, py0 + schritt));
-            }
-        }
-        let grund: Vec<[f32; 3]> = (0..h).map(|y| hintergrund.farbe((y as f32 + 0.5) / h as f32 * (h as f32 * schritt / ort.h) - 0.5 * h as f32 * schritt / ort.h)).collect();
-        // Preis, Stückzahl und Zeichen am oberen und unteren Rand sind hell und farblos.
-        let gewicht: Vec<f32> = (0..b * h)
-            .map(|i| {
-                let y = (i / b) as f32;
-                let zone = y < 0.28 * einheit || y > h as f32 - 0.32 * einheit;
-                let p = px[i];
-                let (max, min) = (p[0].max(p[1]).max(p[2]), p[0].min(p[1]).min(p[2]));
-                if zone && min > 105.0 && max - min < 30.0 {
-                    0.0
-                } else {
-                    1.0
-                }
-            })
-            .collect();
-        let leer: Vec<f32> = px.iter().enumerate().map(|(i, p)| gewicht[i] * abweichung(p, &grund[i / b])).collect();
-        let summe = leer.iter().sum();
-        Ausschnitt { b, h, px, grund, gewicht, leer, summe, ecke: (0.34 * einheit) as usize }
-    }
-
-    /// Welcher Teil des Musters liegt im Ausschnitt, wenn seine linke obere Ecke bei (x, y) liegt?
-    /// Breite Icons reichen bis unter den Rand des Felds.
-    fn teil(&self, v: &Muster, (x, y): (i32, i32)) -> (std::ops::Range<usize>, std::ops::Range<usize>) {
-        let bereich = |lage: i32, laenge: usize, platz: usize| {
-            let ende = (platz as i32 - lage).clamp(0, laenge as i32) as usize;
-            ((-lage).max(0) as usize).min(ende)..ende
+        let zeile = b + 2 * RAND;
+        let grund = (0..h).map(|y| hintergrund.farbe((y as f32 + 0.5) / h as f32 * (h as f32 * schritt / ort.h) - 0.5 * h as f32 * schritt / ort.h)).collect();
+        let leer = || vec![0.0f32; zeile * h];
+        let mut a = Ausschnitt {
+            b,
+            h,
+            zeile,
+            px: [leer(), leer(), leer()],
+            grund,
+            gewicht: leer(),
+            leer: leer(),
+            summe: 0.0,
+            leer_ab: vec![0.0; h + 1],
+            leer_bereich: [0.0; 5],
+            ecke: (0.34 * einheit) as usize,
         };
-        (bereich(x, v.b, self.b), bereich(y, v.h, self.h))
+        let (quer, hoch) = (Anteile::neu(x0, schritt, b, bild.b), Anteile::neu(y0, schritt, h, bild.h));
+        a.fuelle(bild, &quer, &hoch, einheit);
+        a
     }
 
-    /// Unerklärter Anteil, wenn das Muster mit der linken oberen Ecke bei `lage` liegt.
-    fn fehler(&self, v: &Muster, lage: (i32, i32)) -> f32 {
-        let (spalten, zeilen) = self.teil(v, lage);
-        let n = spalten.len();
-        let mut gewinn = 0.0;
-        for vy in zeilen {
-            let y = (lage.1 + vy as i32) as usize;
-            let von = y * self.b + (lage.0 + spalten.start as i32) as usize;
-            let g = self.grund[y];
-            let ziel = &self.px[von..von + n];
-            let leer = &self.leer[von..von + n];
-            let gewicht = &self.gewicht[von..von + n];
-            let muster = &v.px[vy * v.b + spalten.start..vy * v.b + spalten.end];
-            for i in 0..n {
-                let t = &muster[i];
-                let modell = [t[0] + t[3] * g[0], t[1] + t[3] * g[1], t[2] + t[3] * g[2]];
-                gewinn += leer[i] - gewicht[i] * abweichung(&ziel[i], &modell);
+    fn fuelle(&mut self, bild: &Bild, quer: &Anteile, hoch: &Anteile, einheit: f32) {
+        if avx2() {
+            // Sicher, weil gerade geprüft wurde, dass der Prozessor es kann.
+            return unsafe { self.fuelle_avx2(bild, quer, hoch, einheit) };
+        }
+        self.fuelle_kern(bild, quer, hoch, einheit)
+    }
+
+    #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
+    unsafe fn fuelle_avx2(&mut self, bild: &Bild, quer: &Anteile, hoch: &Anteile, einheit: f32) {
+        self.fuelle_kern(bild, quer, hoch, einheit)
+    }
+
+    #[inline(always)]
+    fn fuelle_kern(&mut self, bild: &Bild, quer: &Anteile, hoch: &Anteile, einheit: f32) {
+        let (b, h) = (self.b, self.h);
+        // Erst je Ergebniszeile die Bildzeilen mischen, dann waagrecht zusammenfassen.
+        let links = quer.ab[0];
+        let breite = quer.ab[b - 1] + quer.laenge - links;
+        let mut summen = vec![0.0f32; 3 * breite];
+        let (sr, rest) = summen.split_at_mut(breite);
+        let (sg, sb) = rest.split_at_mut(breite);
+        for y in 0..h {
+            sr.fill(0.0);
+            sg.fill(0.0);
+            sb.fill(0.0);
+            let (oben, anteile) = hoch.von(y);
+            for (k, &f) in anteile.iter().enumerate().filter(|(_, f)| **f > 0.0) {
+                let ab = ((oben + k) * bild.b + links) * 4;
+                let quelle = &bild.px[ab..ab + 4 * breite];
+                for (((p, r), g), b) in quelle.chunks_exact(4).zip(sr.iter_mut()).zip(sg.iter_mut()).zip(sb.iter_mut()) {
+                    *r += f * p[2] as f32;
+                    *g += f * p[1] as f32;
+                    *b += f * p[0] as f32;
+                }
+            }
+            for x in 0..b {
+                let (ab, anteile) = quer.von(x);
+                let ab = ab - links;
+                let mut p = [0.0f32; 3];
+                for (k, &f) in anteile.iter().enumerate() {
+                    p[0] += f * sr[ab + k];
+                    p[1] += f * sg[ab + k];
+                    p[2] += f * sb[ab + k];
+                }
+                let i = y * self.zeile + RAND + x;
+                for k in 0..3 {
+                    self.px[k][i] = p[k];
+                }
+                // Preis, Stückzahl und Zeichen am oberen und unteren Rand sind hell und farblos.
+                let zone = (y as f32) < 0.28 * einheit || y as f32 > h as f32 - 0.32 * einheit;
+                let (max, min) = (p[0].max(p[1]).max(p[2]), p[0].min(p[1]).min(p[2]));
+                self.gewicht[i] = if zone && min > 105.0 && max - min < 30.0 { 0.0 } else { 1.0 };
             }
         }
-        1.0 - gewinn / self.summe.max(1.0)
+        self.ohne_haken(einheit);
+        let mut bereiche = Bereiche::default();
+        for y in 0..h {
+            let g = self.grund[y];
+            let i = y * self.zeile;
+            let innen = i + RAND..i + RAND + b;
+            let quelle = self.px[0][innen.clone()].iter().zip(&self.px[1][innen.clone()]).zip(&self.px[2][innen.clone()]);
+            for (((&r, &gr), &bl), (l, w)) in quelle.zip(self.leer[innen.clone()].iter_mut().zip(&self.gewicht[innen])) {
+                *l = w * abweichung([r - g[0], gr - g[1], bl - g[2]]);
+            }
+            bereiche.dazu(y, h, self.ecke, &self.leer[i..i + self.zeile]);
+        }
+        self.leer_bereich = bereiche.summen(b, self.ecke);
+        for y in (0..h).rev() {
+            let i = y * self.zeile + RAND;
+            self.leer_ab[y] = self.leer_ab[y + 1] + self.leer[i..i + b].iter().sum::<f32>();
+        }
+        self.summe = self.leer_ab[0];
+    }
+
+    /// Am Collection Table malt das Spiel einen grellen gelbgrünen Haken mitten auf Items, die schon
+    /// drinliegen. Er zählt samt seinem Rand nicht mit.
+    fn ohne_haken(&mut self, einheit: f32) {
+        let mitte = |seite: usize| {
+            let (m, weite) = (seite as f32 / 2.0 - 0.5, 0.25 * einheit);
+            ((m - weite).ceil().max(0.0) as usize)..((m + weite).ceil() as usize).min(seite)
+        };
+        let mut haken = Vec::new();
+        for y in mitte(self.h) {
+            for x in mitte(self.b) {
+                let i = y * self.zeile + RAND + x;
+                let (r, g, b) = (self.px[0][i], self.px[1][i], self.px[2][i]);
+                if g > 140.0 && b < 0.5 * g && r > 0.55 * g && r < 0.92 * g {
+                    haken.push((x, y));
+                }
+            }
+        }
+        if (haken.len() as f32) < 0.015 * einheit * einheit {
+            return;
+        }
+        for (x, y) in haken {
+            for ny in y.saturating_sub(1)..(y + 2).min(self.h) {
+                let i = ny * self.zeile + RAND;
+                self.gewicht[i + x.saturating_sub(1)..i + (x + 2).min(self.b)].fill(0.0);
+            }
+        }
+    }
+
+    /// Welche Zeilen des Musters liegen im Ausschnitt, wenn seine linke obere Ecke bei `lage` liegt?
+    /// Breite Icons reichen bis unter den Rand des Felds. Leer, wenn es viel zu weit daneben liegt.
+    #[inline(always)]
+    fn teil(&self, v: &Muster, lage: (i32, i32)) -> std::ops::Range<usize> {
+        let ende = lage.0 + (v.bloecke * BREIT) as i32;
+        if lage.0 < -(RAND as i32) || ende > (self.b + RAND) as i32 {
+            return 0..0;
+        }
+        let bis = (self.h as i32 - lage.1).clamp(0, v.h as i32) as usize;
+        ((-lage.1).max(0) as usize).min(bis)..bis
+    }
+
+    schnell! {
+        /// Unerklärter Anteil, wenn das Muster mit der linken oberen Ecke bei `lage` liegt. Bricht ab,
+        /// sobald feststeht, dass es nicht besser als `grenze` wird.
+        fn fehler / fehler_avx2 / fehler_kern(&self, v: &Muster, lage: (i32, i32), grenze: f32) -> f32 {
+            let summe = self.summe.max(1.0);
+            let mut gewinn = [0.0f32; BREIT];
+            for vy in self.teil(v, lage) {
+                let y = (lage.1 + vy as i32) as usize;
+                let von = (y * self.zeile + RAND) as i32 + lage.0;
+                let g = self.grund[y];
+                for (n, m) in v.zeile(vy).iter().enumerate() {
+                    let ab = von as usize + n * BREIT;
+                    let (zr, zg, zb) = (acht(&self.px[0], ab), acht(&self.px[1], ab), acht(&self.px[2], ab));
+                    let (leer, gewicht) = (acht(&self.leer, ab), acht(&self.gewicht, ab));
+                    for i in 0..BREIT {
+                        let t = m.durch[i];
+                        let d = [zr[i] - m.farbe[0][i] - t * g[0], zg[i] - m.farbe[1][i] - t * g[1], zb[i] - m.farbe[2][i] - t * g[2]];
+                        gewinn[i] += leer[i] - gewicht[i] * abweichung(d);
+                    }
+                }
+                if vy % 4 == 3 {
+                    // Selbst wenn alles Weitere genau passt
+                    let bestenfalls = 1.0 - (zusammen(&gewinn) + self.leer_ab[y + 1]) / summe;
+                    if bestenfalls >= grenze {
+                        return bestenfalls;
+                    }
+                }
+            }
+            1.0 - zusammen(&gewinn) / summe
+        }
     }
 
     /// Kleinster Fehler für alle Lagen bis `weite` Pixel um die Mitte: (Fehler, Lage).
     fn beste_lage(&self, v: &Muster, weite: i32) -> (f32, (i32, i32)) {
         let mitte = self.mitte(v);
-        let mut best = (f32::MAX, mitte);
+        // Die Mitte zuerst, dort passt es meistens am besten. Dann brechen die anderen früh ab.
+        let mut best = (self.fehler(v, mitte, f32::MAX), mitte);
         for y in mitte.1 - weite..=mitte.1 + weite {
             for x in mitte.0 - weite..=mitte.0 + weite {
-                let f = self.fehler(v, (x, y));
-                if f < best.0 {
-                    best = (f, (x, y));
+                if (x, y) != mitte {
+                    let f = self.fehler(v, (x, y), best.0);
+                    if f < best.0 {
+                        best = (f, (x, y));
+                    }
                 }
             }
         }
         best
     }
 
-    /// Ausgleichsrechnung: Bild = p * Icon + Aufhellung * Deckung + Hintergrund. So passt ein Icon
-    /// auch, wenn das Spiel heller oder dunkler eingestellt ist oder die Maus auf dem Feld steht.
-    /// Liefert p, die Aufhellung und den Fehler (ungefähr, zum schnellen Aussortieren).
-    fn ausgleich(&self, v: &Muster, lage: (i32, i32)) -> (f32, f32, f32) {
-        let (spalten, zeilen) = self.teil(v, lage);
-        let n = spalten.len();
-        let (mut tt, mut aa, mut rt, mut rr, mut aussen) = (1.0f32, 1.0f32, 1.0f32, 0.0f32, self.summe);
-        let (mut ta, mut ra) = (0.0f32, 0.0f32);
-        for vy in zeilen {
-            let y = (lage.1 + vy as i32) as usize;
-            let von = y * self.b + (lage.0 + spalten.start as i32) as usize;
-            let g = self.grund[y];
-            let ziel = &self.px[von..von + n];
-            let leer = &self.leer[von..von + n];
-            let gewicht = &self.gewicht[von..von + n];
-            let muster = &v.px[vy * v.b + spalten.start..vy * v.b + spalten.end];
-            for i in 0..n {
-                let (t, w, z) = (&muster[i], gewicht[i], &ziel[i]);
-                let a = 1.0 - t[3];
-                aussen -= leer[i];
-                aa += 3.0 * w * a * a;
-                let r = [z[0] - t[3] * g[0], z[1] - t[3] * g[1], z[2] - t[3] * g[2]];
-                tt += w * (t[0] * t[0] + t[1] * t[1] + t[2] * t[2]);
-                rt += w * (r[0] * t[0] + r[1] * t[1] + r[2] * t[2]);
-                rr += w * (r[0] * r[0] + r[1] * r[1] + r[2] * r[2]);
-                ta += w * (t[0] + t[1] + t[2]) * a;
-                ra += w * (r[0] + r[1] + r[2]) * a;
+    schnell! {
+        /// Ausgleichsrechnung: Bild = p * Icon + Aufhellung * Deckung + Hintergrund. So passt ein Icon
+        /// auch, wenn das Spiel heller oder dunkler eingestellt ist oder die Maus auf dem Feld steht.
+        /// Liefert p, die Aufhellung und den Fehler (ungefähr, zum schnellen Aussortieren).
+        fn ausgleich / ausgleich_avx2 / ausgleich_kern(&self, v: &Muster, lage: (i32, i32)) -> (f32, f32, f32) {
+            const NULL: [f32; BREIT] = [0.0; BREIT];
+            let (mut tt, mut aa, mut rt, mut rr, mut innen, mut ta, mut ra) = (NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+            for vy in self.teil(v, lage) {
+                let y = (lage.1 + vy as i32) as usize;
+                let von = (y * self.zeile + RAND) as i32 + lage.0;
+                let g = self.grund[y];
+                for (n, m) in v.zeile(vy).iter().enumerate() {
+                    let ab = von as usize + n * BREIT;
+                    let (zr, zg, zb) = (acht(&self.px[0], ab), acht(&self.px[1], ab), acht(&self.px[2], ab));
+                    let (leer, gewicht) = (acht(&self.leer, ab), acht(&self.gewicht, ab));
+                    for i in 0..BREIT {
+                        let d = m.durch[i];
+                        let a = 1.0 - d;
+                        // Ganz durchsichtige Punkte gehören nicht zum Icon.
+                        let da = if a > 0.001 { 1.0 } else { 0.0 };
+                        let w = gewicht[i] * da;
+                        let (t0, t1, t2) = (m.farbe[0][i], m.farbe[1][i], m.farbe[2][i]);
+                        let (r0, r1, r2) = (zr[i] - d * g[0], zg[i] - d * g[1], zb[i] - d * g[2]);
+                        innen[i] += da * leer[i];
+                        aa[i] += w * a * a;
+                        tt[i] += w * (t0 * t0 + t1 * t1 + t2 * t2);
+                        rt[i] += w * (r0 * t0 + r1 * t1 + r2 * t2);
+                        rr[i] += w * (r0 * r0 + r1 * r1 + r2 * r2);
+                        ta[i] += w * a * (t0 + t1 + t2);
+                        ra[i] += w * a * (r0 + r1 + r2);
+                    }
+                }
             }
+            let (tt, aa, rt) = (1.0 + zusammen(&tt), 1.0 + 3.0 * zusammen(&aa), 1.0 + zusammen(&rt));
+            let (rr, ta, ra, aussen) = (zusammen(&rr), zusammen(&ta), zusammen(&ra), self.summe - zusammen(&innen));
+            // Kleine Bremse, damit bei wenig Kontrast nichts Wildes herauskommt
+            let (lt, la) = (0.05 * tt, 0.10 * aa);
+            let oben = rt + lt - ra * ta / (aa + la);
+            let unten = tt + lt - ta * ta / (aa + la);
+            let p = (oben / unten.max(1.0)).clamp(0.6, 1.4);
+            let ton = ((ra - p * ta) / (aa + la)).clamp(-30.0, 80.0);
+            let paare = ton * ton * aa + 2.0 * p * ton * ta - 2.0 * ton * ra;
+            let rest = (rr + p * p * tt - 2.0 * p * rt + paare).max(0.0);
+            (p, ton, (rest + aussen.max(0.0)) / self.summe.max(1.0))
         }
-        // Kleine Bremse, damit bei wenig Kontrast nichts Wildes herauskommt
-        let (lt, la) = (0.05 * tt, 0.10 * aa);
-        let oben = rt + lt - ra * ta / (aa + la);
-        let unten = tt + lt - ta * ta / (aa + la);
-        let p = (oben / unten.max(1.0)).clamp(0.6, 1.4);
-        let ton = ((ra - p * ta) / (aa + la)).clamp(-30.0, 80.0);
-        let paare = ton * ton * aa + 2.0 * p * ton * ta - 2.0 * ton * ra;
-        let rest = (rr + p * p * tt - 2.0 * p * rt + paare).max(0.0);
-        (p, ton, (rest + aussen.max(0.0)) / self.summe.max(1.0))
     }
 
-    /// Wie `fehler`, verträgt aber eine andere Helligkeit und ein fremdes Zeichen in einer der Ecken.
-    fn fehler_tolerant(&self, v: &Muster, lage: (i32, i32)) -> f32 {
-        let (spalten, zeilen) = self.teil(v, lage);
-        let (p, ton, _) = self.ausgleich(v, lage);
-        // Rest je Bereich: vier Ecken und die Mitte
-        let (mut rest, mut leer) = ([0.0f32; 5], [0.0f32; 5]);
-        for py in 0..self.h {
-            let g = self.grund[py];
-            let ecke_y = if py < self.ecke { 0 } else if py >= self.h - self.ecke { 2 } else { 4 };
-            for px in 0..self.b {
-                let ecke_x = if px < self.ecke { 0 } else if px >= self.b - self.ecke { 1 } else { 4 };
-                let bereich = if ecke_x == 4 || ecke_y == 4 { 4 } else { ecke_x + ecke_y };
-                let i = py * self.b + px;
-                leer[bereich] += self.leer[i];
-                let (vx, vy) = ((px as i32 - lage.0) as usize, (py as i32 - lage.1) as usize);
-                rest[bereich] += if spalten.contains(&vx) && zeilen.contains(&vy) {
-                    let t = &v.px[vy * v.b + vx];
-                    let a = 1.0 - t[3];
-                    let modell: [f32; 3] = std::array::from_fn(|k| p * t[k] + a * ton + t[3] * g[k]);
-                    self.gewicht[i] * abweichung(&self.px[i], &modell)
-                } else {
-                    self.leer[i]
-                };
+    schnell! {
+        /// Wie `fehler`, verträgt aber eine andere Helligkeit und ein fremdes Zeichen in einer der Ecken.
+        fn fehler_tolerant / fehler_tolerant_avx2 / fehler_tolerant_kern(&self, v: &Muster, lage: (i32, i32)) -> f32 {
+            let (p, ton, _) = self.ausgleich_kern(v, lage);
+            let zeilen = self.teil(v, lage);
+            // Rest je Bereich: vier Ecken und die Mitte
+            let mut bereiche = Bereiche::default();
+            let mut rest = [0.0f32; ZEILE_MAX];
+            for y in 0..self.h {
+                let ab_zeile = y * self.zeile;
+                rest[..self.zeile].copy_from_slice(&self.leer[ab_zeile..ab_zeile + self.zeile]);
+                let vy = y as i32 - lage.1;
+                if vy >= 0 && zeilen.contains(&(vy as usize)) {
+                    let g = self.grund[y];
+                    let links = (RAND as i32 + lage.0) as usize;
+                    for (n, m) in v.zeile(vy as usize).iter().enumerate() {
+                        let x = links + n * BREIT;
+                        let ab = ab_zeile + x;
+                        let (zr, zg, zb) = (acht(&self.px[0], ab), acht(&self.px[1], ab), acht(&self.px[2], ab));
+                        let gewicht = acht(&self.gewicht, ab);
+                        let ziel = &mut rest[x..x + BREIT];
+                        for i in 0..BREIT {
+                            let t = m.durch[i];
+                            let hell = (1.0 - t) * ton;
+                            let d = [
+                                zr[i] - p * m.farbe[0][i] - hell - t * g[0],
+                                zg[i] - p * m.farbe[1][i] - hell - t * g[1],
+                                zb[i] - p * m.farbe[2][i] - hell - t * g[2],
+                            ];
+                            ziel[i] = gewicht[i] * abweichung(d);
+                        }
+                    }
+                }
+                bereiche.dazu(y, self.h, self.ecke, &rest[..self.zeile]);
             }
-        }
-        let (alles_r, alles_l) = (rest.iter().sum::<f32>(), leer.iter().sum::<f32>().max(1.0));
-        let mut fehler = alles_r / alles_l;
-        for e in 0..4 {
-            // Nur wenn genug übrig bleibt, an dem man das Item noch erkennt
-            if alles_l - leer[e] > 0.45 * alles_l {
-                fehler = fehler.min((alles_r - rest[e]) / (alles_l - leer[e]) + 0.03);
+            let (rest, leer) = (bereiche.summen(self.b, self.ecke), self.leer_bereich);
+            let (alles_r, alles_l) = (rest.iter().sum::<f32>(), leer.iter().sum::<f32>().max(1.0));
+            let mut fehler = alles_r / alles_l;
+            for e in 0..4 {
+                // Nur wenn genug übrig bleibt, an dem man das Item noch erkennt
+                if alles_l - leer[e] > 0.45 * alles_l {
+                    fehler = fehler.min((alles_r - rest[e]) / (alles_l - leer[e]) + 0.03);
+                }
             }
+            fehler + 0.10 * (p - 1.0).abs() + 0.001 * ton.abs()
         }
-        fehler + 0.10 * (p - 1.0).abs() + 0.001 * ton.abs()
     }
 
     fn mitte(&self, v: &Muster) -> (i32, i32) {
@@ -387,7 +675,7 @@ impl Ausschnitt {
     /// Schneller Vergleich genau in der Mitte, für die Vorauswahl.
     fn vorab(&self, v: &Muster) -> f32 {
         let mitte = self.mitte(v);
-        self.fehler(v, mitte).min(self.ausgleich(v, mitte).2 + 0.05)
+        self.fehler(v, mitte, f32::MAX).min(self.ausgleich(v, mitte).2 + 0.05)
     }
 }
 
@@ -505,7 +793,7 @@ impl<'a> Fein<'a> {
             // Um einen halben Pixel verschoben liegt die beste Lage gleich daneben.
             for y in grob.1 - halb.1 as i32..=grob.1 {
                 for x in grob.0 - halb.0 as i32..=grob.0 {
-                    let f = self.ausschnitt(g, 0, halb).fehler(&v.fein, (x, y));
+                    let f = self.ausschnitt(g, 0, halb).fehler(&v.fein, (x, y), best.0);
                     if f < best.0 {
                         best = (f, (x, y), 0, halb);
                     }
@@ -519,7 +807,7 @@ impl<'a> Fein<'a> {
             let m = a.mitte(&v.fein);
             let lage = (m.0 + ab.0, m.1 + ab.1);
             // Wo es schon gut passt, noch einmal genau nachsehen.
-            let (f, lage) = if best.0 < 0.5 { a.beste_lage(&v.fein, 1) } else { (a.fehler(&v.fein, lage), lage) };
+            let (f, lage) = if best.0 < 0.5 { a.beste_lage(&v.fein, 1) } else { (a.fehler(&v.fein, lage, best.0), lage) };
             if f < best.0 {
                 best = (f, lage, stufe, best.3);
             }
@@ -678,16 +966,14 @@ fn bestaetige(bild: &Bild, r: &Raster, alt: &Fund) -> Option<Fund> {
 fn ist_belegt(bild: &Bild, r: &Raster, spalte: usize, zeile: usize) -> bool {
     let ort = Kasten { x: r.x + spalte as f32 * r.abstand, y: r.y + zeile as f32 * r.abstand, b: r.abstand, h: r.abstand };
     let a = Ausschnitt::neu(bild, &ort, r.abstand, &Hintergrund::neu(bild, &ort, r.abstand), GROB, true);
-    let auffaellig = a
-        .px
-        .iter()
-        .zip(&a.leer)
-        .filter(|(p, leer)| {
-            let (max, min) = (p[0].max(p[1]).max(p[2]), p[0].min(p[1]).min(p[2]));
-            **leer > 0.0 && (max > 100.0 || max - min > 16.0) || **leer > 900.0
+    let auffaellig = (0..a.leer.len())
+        .filter(|&i| {
+            let (r, g, b) = (a.px[0][i], a.px[1][i], a.px[2][i]);
+            let (max, min) = (r.max(g).max(b), r.min(g).min(b));
+            a.leer[i] > 0.0 && (max > 100.0 || max - min > 16.0) || a.leer[i] > 900.0
         })
         .count();
-    auffaellig >= 4 && a.summe / a.px.len() as f32 > 30.0
+    auffaellig >= 4 && a.summe / (a.b * a.h) as f32 > 30.0
 }
 
 /// Grobes Farbbild einer Zelle, um Änderungen zu bemerken.
@@ -711,6 +997,11 @@ fn unterschied(a: &Abdruck, b: &Abdruck) -> usize {
 /// Sieht das Feld noch gleich aus? Was hinter durchsichtigen Feldern durchscheint, zählt nicht.
 fn unveraendert(a: &Abdruck, b: &Abdruck) -> bool {
     unterschied(a, b) < 2
+}
+
+/// Ist in dem Feld gar nichts passiert? Dann käme eine neue Prüfung zum selben Ergebnis.
+fn stillstand(a: &Abdruck, b: &Abdruck) -> bool {
+    a.iter().flatten().zip(b.iter().flatten()).all(|(a, b)| (a - b).abs() < 1.0)
 }
 
 /// Ab so vielen anderen Stellen liegt in einem Feld wohl etwas Neues.
@@ -759,6 +1050,10 @@ impl Takt {
 pub struct Stand {
     pub raster: Raster,
     abdruecke: Vec<Abdruck>,
+    /// So sah ein unklares Feld bei der letzten Prüfung aus
+    geprueft: Vec<Option<Abdruck>>,
+    /// Liegt in der Zelle etwas? Leer, wenn sich die Lage des Rasters geändert hat.
+    belegt: Vec<bool>,
     /// Beste Vorlage je Zelle und Größe
     funde: Vec<[Option<Fund>; 4]>,
     takt: Vec<Takt>,
@@ -851,6 +1146,8 @@ impl Stand {
             self.abdruecke[i] = abdruck(bild, &self.raster, i % r.spalten, i / r.spalten);
         }
         self.takt.fill(Takt::default());
+        self.geprueft.fill(None);
+        self.belegt.clear();
         true
     }
 
@@ -868,7 +1165,13 @@ impl Stand {
             .collect();
         let gleich: Vec<bool> =
             (0..zellen.len()).map(|i| alt.zip(alte[i]).is_some_and(|(a, n)| unveraendert(&a.abdruecke[n], &abdruecke[i]))).collect();
-        let belegt: Vec<bool> = zellen.iter().map(|&(s, z)| ist_belegt(bild, &r, s, z)).collect();
+        let belegt: Vec<bool> = (0..zellen.len())
+            .map(|i| {
+                let bekannt = alt.zip(alte[i]).filter(|_| gleich[i]).and_then(|(a, n)| a.belegt.get(n).copied());
+                bekannt.unwrap_or_else(|| ist_belegt(bild, &r, zellen[i].0, zellen[i].1))
+            })
+            .collect();
+        let mut geprueft: Vec<Option<Abdruck>> = abdruecke.iter().copied().map(Some).collect();
         let geklaert = alt.map(Stand::geklaert).unwrap_or_default();
         let mut takt = vec![Takt::default(); zellen.len()];
         let mut dran = vec![true; zellen.len()];
@@ -878,9 +1181,17 @@ impl Stand {
                 if geklaert[n] {
                     // Unter einem sicher erkannten Item ist nichts anderes zu suchen.
                     dran[i] = stark;
+                    geprueft[i] = None;
                 } else {
                     takt[i] = a.takt[n];
                     dran[i] = takt[i].weiter(stark);
+                    if a.geprueft[n].is_some_and(|g| !dran[i] || stillstand(&g, &abdruecke[i])) {
+                        if dran[i] {
+                            takt[i].versuche = takt[i].versuche.max(GENUG_VERSUCHT);
+                        }
+                        dran[i] = false;
+                        geprueft[i] = a.geprueft[n];
+                    }
                 }
                 // Mit dem Stand der letzten Prüfung vergleichen, sonst bleiben langsame Änderungen unbemerkt.
                 if gleich[i] || !geklaert[n] && !stark {
@@ -927,19 +1238,19 @@ impl Stand {
                 (0..f.hoch).flat_map(|y| (0..f.breit).map(move |x| nummer(f.spalte + x, f.zeile + y))).for_each(|n| fertig[n] = true);
             }
         }
-        let mut stand = Stand { raster: r, abdruecke, funde, takt, unklar: 0, prueft: false };
-        stand.zaehle_unklare(grau, &belegt);
+        let mut stand = Stand { raster: r, abdruecke, geprueft, belegt, funde, takt, unklar: 0, prueft: false };
+        stand.zaehle_unklare(grau);
         stand
     }
 
     /// Zählt, wo etwas liegt, das nicht sicher erkannt ist. Felder ohne Strich dazwischen gehören zum
     /// selben Item. Was über mehr als 2x2 Felder geht, zählt nicht: Waffen braucht der Tisch nie, und
     /// ein Tooltip ist kein Item.
-    fn zaehle_unklare(&mut self, grau: &Grau, belegt: &[bool]) {
+    fn zaehle_unklare(&mut self, grau: &Grau) {
         let r = self.raster;
         let geklaert = self.geklaert();
         // Ändert sich ein Feld in jedem Bild, ist dort die Spielwelt zu sehen und kein Item.
-        let mut offen: Vec<bool> = (0..r.zellen()).map(|i| belegt[i] && !geklaert[i] && self.takt[i].unruhe <= 2).collect();
+        let mut offen: Vec<bool> = (0..r.zellen()).map(|i| self.belegt[i] && !geklaert[i] && self.takt[i].unruhe <= 2).collect();
         for start in 0..r.zellen() {
             if !std::mem::take(&mut offen[start]) {
                 continue;
@@ -1029,7 +1340,7 @@ fn erledige_alle(bild: &Bild, r: &Raster, offen: &[Aufgabe]) -> Vec<(usize, usiz
         return arbeite();
     }
     std::thread::scope(|t| {
-        let laufend: Vec<_> = (0..THREADS).map(|_| t.spawn(&arbeite)).collect();
+        let laufend: Vec<_> = (0..threads()).map(|_| t.spawn(&arbeite)).collect();
         laufend.into_iter().flat_map(|l| l.join().unwrap_or_default()).collect()
     })
 }

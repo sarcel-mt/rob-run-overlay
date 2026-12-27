@@ -12,7 +12,7 @@ No more tabbing out to a wiki, no more selling the one lighter you were missing.
 
 ## Features
 
-- **Automatic.** Open your bag, a safe or the fence. The green marks appear by themselves, usually in under half a second.
+- **Automatic.** Open your bag, a safe or the fence. The green marks appear by themselves, usually within a few tenths of a second.
 - **Knows all 34 sets.** Green means keep it for the table. No colour means the table does not need it, or the overlay is not sure.
 - **Tells you what it is doing.** A small bar at the top shows whether it is scanning, done or unsure. F10 scans again from scratch.
 - **Works in every game language.** It compares icons, not text. The overlay itself is available in English and German.
@@ -57,7 +57,7 @@ What the overlay does: it takes screenshots of the game window and draws on top 
 2. It finds the inventory grid, then compares each item with small reference icons.
 3. It draws the marks in a transparent window that lets every click through.
 
-In my tests on variations of real screenshots it found 2723 of 2744 items and marked nothing by mistake. I mostly use it at 1280×960. Other resolutions were only tested with simulated inventories, and I have only run it on Windows 11.
+In my tests on variations of real screenshots (other sizes, brighter picture, mouse on the item) it found 3739 of 3822 items and marked nothing by mistake. I mostly use it at 1280×960 and 1440×1080. Other resolutions were only tested with simulated inventories, and I have only run it on Windows 11.
 
 **Something is not recognised?** Open an [issue](../../issues) with a screenshot of the whole game window. Cover player names and the chat first.
 
@@ -76,7 +76,7 @@ Try it on a screenshot without starting the game:
 rob-run-overlay.exe --inventar screenshot.png --aus result.bmp
 ```
 
-New sets after a game update go into [`src/daten.rs`](src/daten.rs). Every text in the window is written as a (German, English) pair right where it is used, see [`src/sprache.rs`](src/sprache.rs). Pull requests are welcome.
+New sets after a game update go into [`src/daten.rs`](src/daten.rs). If the game redraws an icon, a cut-out of the new one goes into `vorlagen`. Every text in the window is written as a (German, English) pair right where it is used, see [`src/sprache.rs`](src/sprache.rs). Pull requests are welcome.
 
 ## Credits
 
